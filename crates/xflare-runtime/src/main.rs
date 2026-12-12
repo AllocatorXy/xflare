@@ -379,9 +379,77 @@ fn resolve_api_key(
         let raw = std::fs::read_to_string(path).map_err(|e| {
             format!("Failed to read --api-key-file '{}': {e}", path.display())
         })?;
-        return Ok(Some(raw.trim().to_owned()));
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "--api-key-file '{}' is empty or whitespace-only; refusing fail-open auth",
+                path.display()
+            )
+            .into());
+        }
+        return Ok(Some(trimmed));
     }
-    Ok(api_key)
+    if let Some(inline) = api_key {
+        let trimmed = inline.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("--api-key must be non-empty; refusing fail-open auth".into());
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(None)
+}
+
+fn build_lockstep_swap_config_with_driver_slabs(
+    tp_world: usize,
+    num_layers: usize,
+    num_experts: usize,
+    hot_slots_per_layer: Vec<usize>,
+    dyn_swaps: usize,
+    vram_exclusive: bool,
+    vram_excl_per_layer: usize,
+    driver_slabs: usize,
+) -> LockstepSwapConfig {
+    let capped_swaps = if vram_exclusive {
+        // Under `--vram-exclusive`, Stage 1/2a share half of `driver_slabs` for D2H
+        // and Stage 2b uses the other half; keep coordinator budget aligned so ranks never desync.
+        dyn_swaps.min(driver_slabs / 2)
+    } else {
+        dyn_swaps.min(driver_slabs)
+    };
+    let mut ls_cfg = LockstepSwapConfig::with_uniform_hot_slots(
+        tp_world,
+        num_layers,
+        num_experts,
+        0,
+        capped_swaps,
+    );
+    ls_cfg.hot_slots_per_layer = hot_slots_per_layer;
+    if vram_exclusive {
+        ls_cfg.max_per_layer = ls_cfg.max_per_layer.min(vram_excl_per_layer.clamp(1, 2));
+    }
+    ls_cfg
+}
+
+fn build_lockstep_swap_config(
+    tp_world: usize,
+    num_layers: usize,
+    num_experts: usize,
+    hot_slots_per_layer: Vec<usize>,
+    dyn_swaps: usize,
+    vram_exclusive: bool,
+    vram_excl_per_layer: usize,
+) -> LockstepSwapConfig {
+    let driver_slabs = xflare_cpu::swap::desired_driver_slabs_for(dyn_swaps, vram_exclusive);
+    build_lockstep_swap_config_with_driver_slabs(
+        tp_world,
+        num_layers,
+        num_experts,
+        hot_slots_per_layer,
+        dyn_swaps,
+        vram_exclusive,
+        vram_excl_per_layer,
+        driver_slabs,
+    )
 }
 
 fn apply_engram_load_options(
@@ -731,24 +799,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let hot_slots_per_layer: Vec<usize> =
                     initial_slot_maps.iter().map(Vec::len).collect();
                 if hot_slots_per_layer.iter().any(|&n| n > 0) {
-                    let mut ls_cfg = LockstepSwapConfig::with_uniform_hot_slots(
+                    let ls_cfg = build_lockstep_swap_config(
                         tp_world,
                         tp_manifest.num_layers,
                         tp_manifest.num_experts,
-                        0,
+                        hot_slots_per_layer,
                         dyn_swaps,
+                        vram_exclusive,
+                        vram_excl_per_layer,
                     );
-                    ls_cfg.hot_slots_per_layer = hot_slots_per_layer;
-                    if vram_exclusive {
-                        ls_cfg.max_per_layer = ls_cfg.max_per_layer.min(vram_excl_per_layer);
-                    }
+                    let eff_swaps = ls_cfg.max_swaps_per_step;
                     lockstep_coord = Some(Arc::new(LockstepSwapCoordinator::new(
                         ls_cfg,
                         initial_slot_maps,
                     )?));
                     eprintln!(
                         "[xflare-serve] Initialized LockstepSwapCoordinator (tp_world={}, layers={}, experts={}, max_swaps={})",
-                        tp_world, tp_manifest.num_layers, tp_manifest.num_experts, dyn_swaps
+                        tp_world, tp_manifest.num_layers, tp_manifest.num_experts, eff_swaps
                     );
                 }
             }
@@ -1494,6 +1561,20 @@ mod tests {
         assert!(validate_core_mailbox_abi(&p_unver).unwrap_err().contains("missing `mailbox_abi_version`"));
         let _ = fs::remove_file(p_unver);
 
+        let p_v10_base = temp_hot_init(
+            "compat_v10_base",
+            &format!(r#"{{"mailbox_abi_version": {}, "mailbox_struct_bytes": 6431872}}"#, MAILBOX_ABI_VERSION),
+        );
+        assert!(validate_core_mailbox_abi(&p_v10_base).is_ok());
+        let _ = fs::remove_file(p_v10_base);
+
+        let p_small = temp_hot_init(
+            "too_small_v10",
+            &format!(r#"{{"mailbox_abi_version": {}, "mailbox_struct_bytes": 6431871}}"#, MAILBOX_ABI_VERSION),
+        );
+        assert!(validate_core_mailbox_abi(&p_small).unwrap_err().contains("XFlareMailbox struct size"));
+        let _ = fs::remove_file(p_small);
+
         let p_sz = temp_hot_init(
             "wrong_sz",
             &format!(r#"{{"mailbox_abi_version": {}, "mailbox_struct_bytes": {}}}"#, MAILBOX_ABI_VERSION, XFlareMailbox::byte_size() + 1),
@@ -1524,7 +1605,13 @@ mod tests {
 
         let empty_path = std::env::temp_dir().join(format!("xflare-key-empty-{nanos}.txt"));
         fs::write(&empty_path, "  \n").unwrap();
-        assert_eq!(resolve_api_key(None, Some(&empty_path)).unwrap().as_deref(), Some(""));
+        assert!(resolve_api_key(None, Some(&empty_path)).is_err());
+        assert!(resolve_api_key(Some("   ".into()), None).is_err());
+        assert_eq!(
+            resolve_api_key(Some("sk-inline".into()), None).unwrap().as_deref(),
+            Some("sk-inline")
+        );
+        assert!(resolve_api_key(None, None).unwrap().is_none());
 
         let missing_path = std::env::temp_dir().join(format!("xflare-key-missing-{nanos}.txt"));
         assert!(resolve_api_key(None, Some(&missing_path)).is_err());
@@ -1635,4 +1722,50 @@ mod tests {
         assert!(!dbg.contains("super-secret-xyz"));
     }
 
+    #[test]
+    fn test_build_lockstep_swap_config_clamps_vram_exclusive() {
+        let cfg_excl_hi = build_lockstep_swap_config(2, 4, 16, vec![8; 4], 32, true, 1);
+        assert_eq!(cfg_excl_hi.max_swaps_per_step, xflare_cpu::swap::MAX_SWAPS_PER_STEP / 2);
+        assert_eq!(cfg_excl_hi.max_per_layer, 1);
+
+        let cfg_excl_lo = build_lockstep_swap_config(2, 4, 16, vec![8; 4], 4, true, 2);
+        assert_eq!(cfg_excl_lo.max_swaps_per_step, 4);
+        assert_eq!(cfg_excl_lo.max_per_layer, 2);
+
+        let cfg_non_excl = build_lockstep_swap_config(2, 4, 16, vec![8; 4], 64, false, 1);
+        assert_eq!(cfg_non_excl.max_swaps_per_step, xflare_cpu::swap::MAX_SWAPS_PER_STEP);
+    }
+
+    #[test]
+    fn test_build_lockstep_swap_config_respects_driver_slabs_override() {
+        let driver_slabs = xflare_cpu::swap::desired_driver_slabs_for_with_env(6, true, Some("8"));
+        assert_eq!(driver_slabs, 8);
+        let cfg_excl = build_lockstep_swap_config_with_driver_slabs(
+            2,
+            4,
+            16,
+            vec![8; 4],
+            6,
+            true,
+            1,
+            driver_slabs,
+        );
+        assert_eq!(cfg_excl.max_swaps_per_step, 4);
+        assert_eq!(cfg_excl.max_per_layer, 1);
+
+        let driver_slabs_non_excl =
+            xflare_cpu::swap::desired_driver_slabs_for_with_env(12, false, Some("8"));
+        assert_eq!(driver_slabs_non_excl, 8);
+        let cfg_non_excl = build_lockstep_swap_config_with_driver_slabs(
+            2,
+            4,
+            16,
+            vec![8; 4],
+            12,
+            false,
+            1,
+            driver_slabs_non_excl,
+        );
+        assert_eq!(cfg_non_excl.max_swaps_per_step, 8);
+    }
 }

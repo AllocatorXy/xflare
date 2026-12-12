@@ -263,6 +263,28 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
         "symbol": "prepare_weights",
         "kind": "api",
     },
+    # --- TP=2 & rank-group upstream recipe hooks ---
+    {
+        "module": "hyperflare_recipes.recipes.deepseek41.bootstrap",
+        "symbol": "_collective_runtimes",
+        "kind": "hook_or_override",
+    },
+    {
+        "module": "hyperflare_recipes.recipes.deepseek41.bootstrap",
+        "symbol": "_context_gather_runtime",
+        "kind": "hook_or_override",
+    },
+    {
+        "module": "hyperflare_recipes.components.mhc_overlap",
+        "symbol": "PreparedFusedMhcAllReducePostYNorm",
+        "kind": "hook_or_override",
+        "required_attrs": ["fits"],
+    },
+    {
+        "module": "ignition.preparation.rank_group",
+        "symbol": "prepare_group",
+        "kind": "api",
+    },
 ]
 
 # Rust tokens expected inside `hyperflare-inference/helios` for `crates/xflare-runtime`
@@ -278,6 +300,8 @@ RUST_HELIOS_TOKENS: list[str] = [
     "embedding_table_workers",
     "prefix_cache",
     "mtp_draft_tokens",
+    "embedding_table_storage",
+    "RankPeers",
 ]
 
 
@@ -492,7 +516,7 @@ def main() -> int:
     ap.add_argument("--freeze", action="store_true", help="Write current upstream snapshot to --contract")
     ap.add_argument("--strict", action="store_true", help="Fail on any missing symbol, signature break, or unreviewed AST drift")
     ap.add_argument("--allow-ast-drift", action="store_true", help="Check signatures/attrs strictly while reporting AST drifts for upgrade review")
-    ap.add_argument("--cargo-check", action="store_true", help="Also run `cargo check` on crates/xflare-runtime")
+    ap.add_argument("--cargo-check", action="store_true", help="Also run `cargo check --locked` on crates/xflare-runtime")
     ap.add_argument("--report", default=None, help="Optional JSON report output path")
     args = ap.parse_args()
 
@@ -501,8 +525,12 @@ def main() -> int:
     current = inspect_current_upstream(env_root)
 
     if args.cargo_check:
+        runtime_manifest = REPO_ROOT / "crates" / "xflare-runtime" / "Cargo.toml"
+        # Use the checkout's pinned dependency graph. Patched source builds can
+        # select their inputs explicitly through Cargo configuration and a matching
+        # prepared Cargo.lock, without mutating the lock during a compatibility check.
         rc_cargo = subprocess.run(
-            ["cargo", "check", "--manifest-path", str(REPO_ROOT / "crates" / "xflare-runtime" / "Cargo.toml")],
+            ["cargo", "check", "--locked", "--manifest-path", str(runtime_manifest)],
             capture_output=True,
             text=True,
         )

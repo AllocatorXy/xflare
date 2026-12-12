@@ -265,13 +265,22 @@ pub fn resolve_rank_manifest_path(
             ),
         ));
     }
-    let raw = PathBuf::from(&m.rank_manifests[rank]);
-    let resolved = if raw.is_absolute() {
+    let resolved = resolve_shard_path(tp_manifest_path, &m.rank_manifests[rank]);
+    Ok((m, resolved))
+}
+
+/// Resolve a shard or sub-manifest entry relative to its parent manifest directory when relative.
+pub fn resolve_shard_path(manifest_path: &Path, shard_entry: &str) -> PathBuf {
+    let raw = PathBuf::from(shard_entry);
+    if raw.is_absolute() {
         raw
     } else {
-        tp_manifest_path.parent().map(|d| d.join(&raw)).unwrap_or(raw)
-    };
-    Ok((m, resolved))
+        manifest_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.join(&raw))
+            .unwrap_or(raw)
+    }
 }
 
 /// Configuration for tiered GPU-VRAM / Host-RAM / NVMe-Cold-Tail loading.
@@ -514,6 +523,7 @@ pub fn load_node_shard_xfw_tiered_on_node(
         node_cpus,
         plan,
         0,
+        0,
     )
 }
 
@@ -523,6 +533,7 @@ fn load_node_shard_xfw_tiered_on_node_with_reserve(
     phys_numa_node: usize,
     node_cpus: &[usize],
     plan: Option<&TieredPoolPlan>,
+    spill_mask: u64,
     node0_reserve_bytes: usize,
 ) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
     let mut f_hdr = File::open(path)?;
@@ -563,11 +574,11 @@ fn load_node_shard_xfw_tiered_on_node_with_reserve(
     if !is_tiered {
         let total_payload = hdr.total_payload_bytes as usize;
         let payload_off = hdr.payload_offset as i64;
-        let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve(
+        let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve_mask(
             phys_numa_node,
             total_payload,
-            hdr.num_nodes as usize,
-            if phys_numa_node == 0 { node0_reserve_bytes } else { 0 },
+            spill_mask,
+            if spill_mask != 0 { node0_reserve_bytes } else { 0 },
         )?;
 
         let file = std::fs::OpenOptions::new()
@@ -774,11 +785,11 @@ fn load_node_shard_xfw_tiered_on_node_with_reserve(
     }
 
     let total_ram_bytes = cur_ram_base.max(4096);
-    let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve(
+    let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve_mask(
         phys_numa_node,
         total_ram_bytes,
-        hdr.num_nodes as usize,
-        if phys_numa_node == 0 { node0_reserve_bytes } else { 0 },
+        spill_mask,
+        if spill_mask != 0 { node0_reserve_bytes } else { 0 },
     )?;
 
     let can_direct = runs.iter().all(|&(d, r, len)| (d & 4095) == 0 && (r & 4095) == 0 && (len & 4095) == 0);
@@ -951,13 +962,9 @@ pub fn load_pool_tiered_with_topology(
     let mut handles = Vec::with_capacity(topo.num_nodes);
     let node0_reserve = tier_cfg.node0_reserve_bytes;
     for (n, p_str) in manifest.shard_files.iter().enumerate() {
-        let raw_path = PathBuf::from(p_str);
-        let path = if raw_path.is_absolute() {
-            raw_path
-        } else {
-            manifest_path.parent().map(|d| d.join(&raw_path)).unwrap_or(raw_path)
-        };
+        let path = resolve_shard_path(manifest_path, p_str);
         let phys_node = topo.node_ids[n];
+        let spill_mask = crate::node0_spill_mask_for_topology(phys_node, &topo.node_ids);
         let cpus = topo.node_cpus[n].clone();
         let plan_n = Arc::clone(&plan);
         handles.push(thread::spawn(move || {
@@ -968,7 +975,8 @@ pub fn load_pool_tiered_with_topology(
                 phys_node,
                 &cpus,
                 if use_plan { Some(&plan_n) } else { None },
-                if phys_node == 0 { node0_reserve } else { 0 },
+                spill_mask,
+                if spill_mask != 0 { node0_reserve } else { 0 },
             )
         }));
     }
@@ -1032,7 +1040,7 @@ mod t2_tp_manifest_tests {
 
         let tp = XfwTpPoolManifest {
             format: XFW_TP_FORMAT.to_string(),
-            model_name: "DeepSeek-V4.1-Flash".to_string(),
+            model_name: "synthetic-moe".to_string(),
             source_checkpoint: "/tmp/ckpt".to_string(),
             tp_size: 2,
             num_layers: 2,
