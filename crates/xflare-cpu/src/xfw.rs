@@ -400,19 +400,28 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
     }
 }
 
-/// Load one NUMA node's `.xfw` shard (v1 or v2) with optional VRAM-exclusive / NVMe-cold-tail tiering.
-pub fn load_node_shard_xfw_tiered(
+/// Load one logical shard (`expected_shard_id`) onto physical Linux NUMA node `phys_numa_node`.
+pub fn load_node_shard_xfw_tiered_on_node(
     path: &Path,
-    expected_node: usize,
+    expected_shard_id: usize,
+    phys_numa_node: usize,
     node_cpus: &[usize],
     plan: Option<&TieredPoolPlan>,
 ) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
-    load_node_shard_xfw_tiered_with_reserve(path, expected_node, node_cpus, plan, 0)
+    load_node_shard_xfw_tiered_on_node_with_reserve(
+        path,
+        expected_shard_id,
+        phys_numa_node,
+        node_cpus,
+        plan,
+        0,
+    )
 }
 
-fn load_node_shard_xfw_tiered_with_reserve(
+fn load_node_shard_xfw_tiered_on_node_with_reserve(
     path: &Path,
-    expected_node: usize,
+    expected_shard_id: usize,
+    phys_numa_node: usize,
     node_cpus: &[usize],
     plan: Option<&TieredPoolPlan>,
     node0_reserve_bytes: usize,
@@ -421,10 +430,10 @@ fn load_node_shard_xfw_tiered_with_reserve(
     let mut page = [0u8; XFW_HEADER_BYTES];
     f_hdr.read_exact(&mut page)?;
     let (hdr, ext_opt) = XfwHeader::from_page_bytes(&page)?;
-    if hdr.node_id as usize != expected_node {
+    if hdr.node_id as usize != expected_shard_id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Shard {:?} has node_id={}, expected {}", path, hdr.node_id, expected_node),
+            format!("Shard {:?} has node_id={}, expected {}", path, hdr.node_id, expected_shard_id),
         ));
     }
     drop(f_hdr);
@@ -444,7 +453,7 @@ fn load_node_shard_xfw_tiered_with_reserve(
         } else {
             let i_n = (hdr.inter / hdr.num_nodes) as usize;
             let h_n = (hdr.hidden / hdr.num_nodes) as usize;
-            (expected_node * i_n, i_n, expected_node * h_n, h_n)
+            (expected_shard_id * i_n, i_n, expected_shard_id * h_n, h_n)
         };
 
     // Fast legacy full-file sequential path when no experts are skipped
@@ -456,10 +465,10 @@ fn load_node_shard_xfw_tiered_with_reserve(
         let total_payload = hdr.total_payload_bytes as usize;
         let payload_off = hdr.payload_offset as i64;
         let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve(
-            expected_node,
+            phys_numa_node,
             total_payload,
             hdr.num_nodes as usize,
-            if expected_node == 0 { node0_reserve_bytes } else { 0 },
+            if phys_numa_node == 0 { node0_reserve_bytes } else { 0 },
         )?;
 
         let file = std::fs::OpenOptions::new()
@@ -667,10 +676,10 @@ fn load_node_shard_xfw_tiered_with_reserve(
 
     let total_ram_bytes = cur_ram_base.max(4096);
     let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve(
-        expected_node,
+        phys_numa_node,
         total_ram_bytes,
         hdr.num_nodes as usize,
-        if expected_node == 0 { node0_reserve_bytes } else { 0 },
+        if phys_numa_node == 0 { node0_reserve_bytes } else { 0 },
     )?;
 
     let can_direct = runs.iter().all(|&(d, r, len)| (d & 4095) == 0 && (r & 4095) == 0 && (len & 4095) == 0);
@@ -789,6 +798,16 @@ fn load_node_shard_xfw_tiered_with_reserve(
     Ok((hdr, ext_opt, shard))
 }
 
+/// Load one NUMA node's `.xfw` shard (v1 or v2) onto `expected_node`.
+pub fn load_node_shard_xfw_tiered(
+    path: &Path,
+    expected_node: usize,
+    node_cpus: &[usize],
+    plan: Option<&TieredPoolPlan>,
+) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
+    load_node_shard_xfw_tiered_on_node(path, expected_node, expected_node, node_cpus, plan)
+}
+
 pub fn load_node_shard_xfw(
     path: &Path,
     expected_node: usize,
@@ -797,19 +816,33 @@ pub fn load_node_shard_xfw(
     load_node_shard_xfw_tiered(path, expected_node, node_cpus, None)
 }
 
-/// Load all 8 NUMA shards in parallel with an optional `PoolTierConfig` (Scheme A + Stage 1.5).
+/// Load pool shards in parallel onto host NUMA nodes.
 pub fn load_pool_tiered(
     manifest_path: &Path,
     tier_cfg: &PoolTierConfig,
 ) -> io::Result<(XfwPoolManifest, MoeGeometry, TieredPoolPlan, Vec<NodeWeightShard>)> {
+    let topo = NumaTopology::detect();
+    load_pool_tiered_with_topology(manifest_path, tier_cfg, &topo)
+}
+
+/// Load pool shards in parallel onto an explicit `NumaTopology` (full host or subset).
+pub fn load_pool_tiered_with_topology(
+    manifest_path: &Path,
+    tier_cfg: &PoolTierConfig,
+    topo: &NumaTopology,
+) -> io::Result<(XfwPoolManifest, MoeGeometry, TieredPoolPlan, Vec<NodeWeightShard>)> {
     let text = std::fs::read_to_string(manifest_path)?;
     let manifest: XfwPoolManifest = serde_json::from_str(&text)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let topo = NumaTopology::detect();
     if manifest.shard_files.len() != topo.num_nodes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Manifest has {} shards, host has {} NUMA nodes", manifest.shard_files.len(), topo.num_nodes),
+            format!(
+                "Manifest has {} shards, active NUMA topology has {} nodes (node_ids={:?})",
+                manifest.shard_files.len(),
+                topo.num_nodes,
+                topo.node_ids
+            ),
         ));
     }
 
@@ -819,17 +852,24 @@ pub fn load_pool_tiered(
     let mut handles = Vec::with_capacity(topo.num_nodes);
     let node0_reserve = tier_cfg.node0_reserve_bytes;
     for (n, p_str) in manifest.shard_files.iter().enumerate() {
-        let path = PathBuf::from(p_str);
+        let raw_path = PathBuf::from(p_str);
+        let path = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            manifest_path.parent().map(|d| d.join(&raw_path)).unwrap_or(raw_path)
+        };
+        let phys_node = topo.node_ids[n];
         let cpus = topo.node_cpus[n].clone();
         let plan_n = Arc::clone(&plan);
         handles.push(thread::spawn(move || {
             crate::pin_current_thread(cpus[0]);
-            load_node_shard_xfw_tiered_with_reserve(
+            load_node_shard_xfw_tiered_on_node_with_reserve(
                 &path,
                 n,
+                phys_node,
                 &cpus,
                 if use_plan { Some(&plan_n) } else { None },
-                if n == 0 { node0_reserve } else { 0 },
+                if phys_node == 0 { node0_reserve } else { 0 },
             )
         }));
     }
