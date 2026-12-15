@@ -210,6 +210,7 @@ impl Default for NormalizedLayerObs {
 struct RankProposal {
     layers: Vec<NormalizedLayerObs>,
     ready_to_swap: bool,
+    layer_capacities: Vec<usize>,
 }
 
 struct LayerSwapState {
@@ -387,6 +388,24 @@ impl LockstepSwapCoordinator {
         observations: &[LayerObservation],
         ready_to_swap: bool,
     ) -> io::Result<LockstepStepPlan> {
+        self.propose_and_wait_step_with_capacity(
+            rank, step, observations, ready_to_swap,
+            &vec![self.cfg.max_per_layer; self.cfg.num_layers],
+        )
+    }
+
+    /// Bound a common plan by every rank's currently available per-layer swap resources.
+    pub fn propose_and_wait_step_with_capacity(
+        &self,
+        rank: usize,
+        step: u64,
+        observations: &[LayerObservation],
+        ready_to_swap: bool,
+        layer_capacities: &[usize],
+    ) -> io::Result<LockstepStepPlan> {
+        if layer_capacities.len() != self.cfg.num_layers {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "lockstep capacity count does not match layers"));
+        }
         if rank >= self.cfg.tp_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -426,6 +445,7 @@ impl LockstepSwapCoordinator {
         g.propose.proposals[rank] = Some(RankProposal {
             layers: norm_obs,
             ready_to_swap,
+            layer_capacities: layer_capacities.to_vec(),
         });
 
         let all_arrived = g.propose.proposals.iter().all(|p| p.is_some());
@@ -630,7 +650,13 @@ fn compute_step_plan(
             continue;
         }
 
-        let cap = cfg.max_per_layer.min(st.hot_slots);
+        let available = proposals.iter()
+            .filter_map(|proposal| proposal.as_ref().map(|rank| rank.layer_capacities[l]))
+            .min().unwrap_or(0);
+        let cap = cfg.max_per_layer.min(st.hot_slots).min(available);
+        if cap == 0 {
+            continue;
+        }
         cold_top.clear();
         hot_bot.clear();
         for e in 0..cfg.num_experts {
@@ -736,6 +762,27 @@ mod tests {
             );
             slot_maps[cmd.layer][cmd.slot] = cmd.new_eid;
         }
+    }
+
+    #[test]
+    fn test_rank_capacity_intersection_limits_plan_before_map_updates() {
+        let initial: Vec<u16> = (0..65).collect();
+        let mut cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 384, 65, 4);
+        cfg.use_doorkeeper = false;
+        cfg.swap_bias = 0.05;
+        cfg.swap_ratio = 1.05;
+        let coordinator = LockstepSwapCoordinator::new(cfg, vec![initial.clone()]).unwrap();
+        let observations = [LayerObservation {
+            layer: 0, hot_hit_eids: vec![],
+            miss_eids: vec![65; 8], cpu_us: 250.0, ram_resident_mask: None,
+        }];
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| coordinator.propose_and_wait_step_with_capacity(0, 0, &observations, true, &[3]).unwrap());
+            let plan = coordinator.propose_and_wait_step_with_capacity(1, 0, &observations, true, &[0]).unwrap();
+            assert!(plan.commands.is_empty());
+            assert_eq!(peer.join().unwrap(), plan);
+        });
+        assert_eq!(coordinator.snapshot_slot_map(0), initial);
     }
 
     #[test]

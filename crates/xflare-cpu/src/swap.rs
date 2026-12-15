@@ -1502,6 +1502,23 @@ impl DynamicHotSwapper {
         self.layers.get(layer).is_some_and(|st| st.desc.is_some())
     }
 
+    /// Maximum immediately enqueueable replacements per layer, before cross-rank reduction.
+    pub fn lockstep_layer_capacities(&self, free_ram_slots: &[usize]) -> Vec<usize> {
+        self.layers.iter().enumerate().map(|(layer, state)| {
+            if !self.is_initialized() || state.desc.is_none() || !self.all_queues_idle() {
+                return 0;
+            }
+            let mut available = state.hot_slots;
+            if state.tiles.is_some() {
+                available = available.min(state.spare_locs.len());
+            }
+            if self.vram_exclusive {
+                available = available.min(free_ram_slots.get(layer).copied().unwrap_or(0));
+            }
+            available
+        }).collect()
+    }
+
     /// Collects local expert IDs from base hot slots that recorded GPU hits in `hot_hits`.
     pub fn collect_hot_hit_eids(
         &self,
@@ -1908,25 +1925,66 @@ impl DynamicHotSwapper {
         self.evict_ns += t_e.elapsed().as_nanos() as u64;
     }
 
-    /// Deterministically enqueues lockstep Stage-1 evictions without doorbell gating.
+    /// Enqueue every agreed command or report failure so all ranks can stop together.
     pub fn enqueue_lockstep_stage1_cmds<FAlloc, FFree>(
         &mut self,
         cmds: &[LockstepSwapCmd],
         active_elastic_count: Option<&AtomicU32>,
         alloc_swap_ram_slot: FAlloc,
         free_swap_ram_slot: FFree,
-    ) where
+    ) -> std::io::Result<()>
+    where
         FAlloc: FnMut(usize) -> Option<u16>,
         FFree: FnMut(usize, u16),
     {
-        if !self.is_enabled() || self.driver.is_none() || cmds.is_empty() {
-            return;
+        if cmds.is_empty() {
+            return Ok(());
         }
-        let entries: Vec<(usize, usize, usize, usize)> = cmds
-            .iter()
-            .map(|c| (c.layer, c.slot, c.old_eid as usize, c.new_eid as usize))
-            .collect();
+        if !self.is_initialized() || !self.all_queues_idle() {
+            return Err(std::io::Error::other("lockstep swap driver is unavailable or busy"));
+        }
+        // RAM slots are also bounded in the proposal. Allocation races/failures below
+        // are detected by checking that every agreed command entered a pipeline queue.
+        let capacities = self.lockstep_layer_capacities(&vec![usize::MAX; self.num_layers]);
+        let mut per_layer = vec![0usize; self.num_layers];
+        let mut seen_slots = std::collections::HashSet::new();
+        let mut seen_candidates = std::collections::HashSet::new();
+        let mut d2h_needed = 0;
+        for command in cmds {
+            let Some(state) = self.layers.get(command.layer) else {
+                return Err(std::io::Error::other("lockstep command layer is out of range"));
+            };
+            let old = command.old_eid as usize;
+            let new = command.new_eid as usize;
+            if command.slot >= state.hot_slots || old >= self.num_experts || new >= self.num_experts
+                || state.slot_to_eid[command.slot] != old as i32 || state.eid_to_slot[new] >= 0
+                || !seen_slots.insert((command.layer, command.slot))
+                || !seen_candidates.insert((command.layer, new))
+            {
+                return Err(std::io::Error::other("lockstep command does not match local slot state"));
+            }
+            per_layer[command.layer] += 1;
+            if per_layer[command.layer] > capacities[command.layer] {
+                return Err(std::io::Error::other("lockstep plan exceeds local layer capacity"));
+            }
+            let elastic = command.slot >= state.base_hot_slots && state.elastic_desc.is_some();
+            if self.vram_exclusive && !elastic {
+                d2h_needed += 1;
+            }
+        }
+        if d2h_needed > self.driver.as_ref().unwrap().num_slabs / 2 {
+            return Err(std::io::Error::other("lockstep plan exceeds D2H slab capacity"));
+        }
+        let entries: Vec<(usize, usize, usize, usize)> = cmds.iter()
+            .map(|c| (c.layer, c.slot, c.old_eid as usize, c.new_eid as usize)).collect();
         self.enqueue_stage1_entries(&entries, active_elastic_count, alloc_swap_ram_slot, free_swap_ram_slot);
+        let enqueued = self.d2h_queue.len() + self.evicted_queue.len();
+        if enqueued != cmds.len() {
+            return Err(std::io::Error::other(format!(
+                "lockstep plan queued {enqueued} of {} commands", cmds.len(),
+            )));
+        }
+        Ok(())
     }
 
     /// Zero-sync inter-step pipeline with read-only Elastic GPU Hot-Slot fast-fill & zero-D2H replacement.
@@ -4374,6 +4432,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_lockstep_plan_uses_real_cold_tile_spares_for_65_and_144_hot_slots() {
+        for (hot_slots, expected_swaps) in [(65, 1), (144, 3)] {
+            let geom = MoeGeometry { hidden: 256, inter: 128, num_experts: 384, act: GatedAct::SwiGlu };
+            let hot_eids: Vec<usize> = (0..hot_slots).collect();
+            let mut cold: Vec<i32> = (hot_slots as i32..384).collect();
+            cold.resize(cold.len().div_ceil(32) * 32, -1);
+            let tiles: Vec<Vec<i32>> = cold.chunks(32).map(|chunk| chunk.to_vec()).collect();
+            let mut config = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 384, hot_slots, 4);
+            config.use_doorkeeper = false;
+            config.swap_bias = 0.05;
+            config.swap_ratio = 1.05;
+            let coordinator = LockstepSwapCoordinator::new(config, vec![hot_eids.iter().map(|&e| e as u16).collect()]).unwrap();
+            struct CancelOnPanic<'a>(&'a LockstepSwapCoordinator);
+            impl Drop for CancelOnPanic<'_> {
+                fn drop(&mut self) {
+                    if thread::panicking() {
+                        self.0.cancel();
+                    }
+                }
+            }
+            let run_rank = |rank| {
+                let _cancel_on_panic = CancelOnPanic(&coordinator);
+                let tables = HostRankTables::new(geom, ExpertFormat::Mxfp4Block32, 384, &hot_eids, &tiles);
+                let (description, tile) = tables.descriptors();
+                let single_slab = StageSlabLayout::for_format(geom, ExpertFormat::Mxfp4Block32, 1).slab_bytes;
+                let mut swapper = DynamicHotSwapper::new(geom, 1, 384, 0, single_slab);
+                swapper.max_swaps_per_step = 4;
+                swapper.driver = Some(CudaDriver::new_host_mock_for_test(single_slab, 8));
+                swapper.observe_layer_planes(0, description, &tile, false, &[0; MAX_HOT_SLOTS_TRACKED], &[]);
+                let observations = [LayerObservation {
+                    layer: 0, hot_hit_eids: vec![],
+                    miss_eids: (hot_slots..hot_slots + 3).flat_map(|e| vec![e as u16; 8]).collect(),
+                    cpu_us: 250.0, ram_resident_mask: None,
+                }];
+                let plan = coordinator.propose_and_wait_step_with_capacity(
+                    rank, 0, &observations, true, &swapper.lockstep_layer_capacities(&[]),
+                ).unwrap();
+                assert_eq!(plan.commands.len(), expected_swaps);
+                assert_eq!(plan.commands[0].new_eid as usize, hot_slots);
+                if hot_slots == 65 {
+                    let impossible = [
+                        LockstepSwapCmd { layer: 0, slot: 0, old_eid: 0, new_eid: 65 },
+                        LockstepSwapCmd { layer: 0, slot: 1, old_eid: 1, new_eid: 66 },
+                    ];
+                    assert!(swapper.enqueue_lockstep_stage1_cmds(&impossible, None, |_| None, |_, _| {}).is_err());
+                    assert!(swapper.all_queues_idle());
+                    tables.assert_valid_state(false);
+                }
+                swapper.enqueue_lockstep_stage1_cmds(&plan.commands, None, |_| None, |_, _| {}).unwrap();
+                assert_eq!(swapper.evicted_queue.len(), expected_swaps);
+                tables.assert_valid_state(true);
+                coordinator.barrier_step_done(rank, 0).unwrap();
+                plan
+            };
+            let (left, right) = thread::scope(|scope| {
+                let left = scope.spawn(|| run_rank(0));
+                let right = run_rank(1);
+                (left.join().unwrap(), right)
+            });
+            assert_eq!(left, right);
+        }
+    }
+
+    #[test]
+    fn test_lockstep_enqueue_reports_missing_ram_slot_instead_of_skipping_command() {
+        let geom = MoeGeometry { hidden: 256, inter: 128, num_experts: 12, act: GatedAct::SwiGlu };
+        let tables = HostRankTables::new(geom, ExpertFormat::Mxfp4Block32, 12, &[0, 1, 2, 3], &[
+            vec![4, 5, 6, 7], vec![8, 9, 10, 11], vec![-1; 4],
+        ]);
+        let (description, tile) = tables.descriptors();
+        let single_slab = StageSlabLayout::for_format(geom, ExpertFormat::Mxfp4Block32, 1).slab_bytes;
+        let mut swapper = DynamicHotSwapper::new(geom, 1, 12, 0, single_slab);
+        swapper.max_swaps_per_step = 4;
+        swapper.set_vram_exclusive(true);
+        swapper.driver = Some(CudaDriver::new_host_mock_for_test(single_slab, 8));
+        swapper.observe_layer_planes(0, description, &tile, false, &[0; MAX_HOT_SLOTS_TRACKED], &[]);
+        assert_eq!(swapper.lockstep_layer_capacities(&[0]), vec![0]);
+        assert_eq!(swapper.lockstep_layer_capacities(&[2]), vec![2]);
+        let command = LockstepSwapCmd { layer: 0, slot: 0, old_eid: 0, new_eid: 4 };
+        let error = swapper.enqueue_lockstep_stage1_cmds(&[command], None, |_| None, |_, _| {}).unwrap_err();
+        assert!(error.to_string().contains("queued 0 of 1"));
+        assert!(swapper.all_queues_idle());
+        tables.assert_valid_state(false);
     }
 
     #[test]

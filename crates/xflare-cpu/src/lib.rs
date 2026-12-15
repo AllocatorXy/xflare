@@ -5281,6 +5281,7 @@ impl HostExpertEngine {
         lockstep_obs: &mut [Option<lockstep_swap::LayerObservation>],
         lockstep_has_obs: &mut bool,
         ready_to_swap: bool,
+        free_ram_slots: &[usize],
         active_elastic_count: Option<&std::sync::atomic::AtomicU32>,
         stop: &AtomicBool,
         alloc_swap_ram_slot: FAlloc,
@@ -5294,15 +5295,21 @@ impl HostExpertEngine {
             lockstep_obs.iter_mut().filter_map(Option::take).collect();
         *lockstep_has_obs = false;
         let step = *lockstep_step;
-        match coord.propose_and_wait_step(rank, step, &step_obs, ready_to_swap) {
+        let capacities = swapper.lockstep_layer_capacities(free_ram_slots);
+        match coord.propose_and_wait_step_with_capacity(rank, step, &step_obs, ready_to_swap, &capacities) {
             Ok(plan) => {
                 if !plan.commands.is_empty() {
-                    swapper.enqueue_lockstep_stage1_cmds(
+                    if let Err(error) = swapper.enqueue_lockstep_stage1_cmds(
                         &plan.commands,
                         active_elastic_count,
                         alloc_swap_ram_slot,
                         free_swap_ram_slot,
-                    );
+                    ) {
+                        eprintln!("[xflare-lockstep] rank={rank} cannot enqueue agreed plan: {error}");
+                        stop.store(true, Ordering::Release);
+                        coord.cancel();
+                        return false;
+                    }
                 }
                 if let Err(e) = coord.barrier_step_done(rank, step) {
                     if e.kind() != std::io::ErrorKind::Interrupted && !stop.load(Ordering::Relaxed) {
@@ -6112,6 +6119,7 @@ impl HostExpertEngine {
                                         &mut lockstep_obs,
                                         &mut lockstep_has_obs,
                                         false,
+                                        &self.tier_plan.as_ref().map(|plan| plan.free_swap_slots.iter().map(Vec::len).collect::<Vec<_>>()).unwrap_or_default(),
                                         Some(&mb.elastic_ctrl.active_elastic_count),
                                         stop,
                                         |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
@@ -6204,6 +6212,7 @@ impl HostExpertEngine {
                                         &mut lockstep_obs,
                                         &mut lockstep_has_obs,
                                         ready_to_swap,
+                                        &self.tier_plan.as_ref().map(|plan| plan.free_swap_slots.iter().map(Vec::len).collect::<Vec<_>>()).unwrap_or_default(),
                                         Some(&mb.elastic_ctrl.active_elastic_count),
                                         stop,
                                         |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
@@ -6362,6 +6371,7 @@ impl HostExpertEngine {
                         &mut lockstep_obs,
                         &mut lockstep_has_obs,
                         false,
+                        &self.tier_plan.as_ref().map(|plan| plan.free_swap_slots.iter().map(Vec::len).collect::<Vec<_>>()).unwrap_or_default(),
                         Some(&mb.elastic_ctrl.active_elastic_count),
                         stop,
                         |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
