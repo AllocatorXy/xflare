@@ -5315,6 +5315,8 @@ impl HostExpertEngine {
                     if e.kind() != std::io::ErrorKind::Interrupted && !stop.load(Ordering::Relaxed) {
                         eprintln!("[xflare-lockstep] rank={rank} barrier_step_done err: {e}");
                     }
+                    stop.store(true, Ordering::Release);
+                    coord.cancel();
                     return false;
                 }
                 *lockstep_step = step + 1;
@@ -5324,6 +5326,8 @@ impl HostExpertEngine {
                 if e.kind() != std::io::ErrorKind::Interrupted && !stop.load(Ordering::Relaxed) {
                     eprintln!("[xflare-lockstep] rank={rank} propose_and_wait_step err: {e}");
                 }
+                stop.store(true, Ordering::Release);
+                coord.cancel();
                 false
             }
         }
@@ -5346,10 +5350,6 @@ impl HostExpertEngine {
         stop: &AtomicBool,
         cfg: MailboxServeConfig,
     ) {
-        let worker_guard = lockstep_swap::WorkerGuard::new(
-            stop,
-            cfg.lockstep_swap.as_ref().map(|(_, coordinator)| coordinator.as_ref()),
-        );
         let h = self.exec.geom.hidden;
         let num_experts = self.exec.geom.num_experts;
         let num_layers = cfg.num_layers.max(1);
@@ -5500,6 +5500,12 @@ impl HostExpertEngine {
         } else {
             None
         };
+        // Drop this guard before the rank's CUDA drivers and pinned slabs.
+        // Cancellation must release peers before resource destruction can wait on them.
+        let worker_guard = lockstep_swap::WorkerGuard::new(
+            stop,
+            cfg.lockstep_swap.as_ref().map(|(_, coordinator)| coordinator.as_ref()),
+        );
         if let Err(error) = worker_guard.publish_cuda_ready(
             swapper.is_initialized(), cfg.cuda_ready.as_deref(),
         ) {
