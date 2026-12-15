@@ -30,6 +30,52 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+struct CpuThreadGuard {
+    stop: Arc<AtomicBool>,
+    lockstep_coord: Option<Arc<LockstepSwapCoordinator>>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+impl CpuThreadGuard {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(ref coord) = self.lockstep_coord {
+            coord.cancel();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+impl Drop for CpuThreadGuard {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn wait_for_cpu_startup(
+    stop: &AtomicBool,
+    stage: &str,
+    mut status: impl FnMut() -> (bool, bool),
+) -> std::io::Result<()> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, format!("CPU startup cancelled during {stage}")));
+        }
+        let (ready, failed) = status();
+        if failed {
+            return Err(std::io::Error::other(format!("CPU startup failed during {stage}")));
+        }
+        if ready {
+            // Readiness must never hide a peer's simultaneous failure/cancellation.
+            if stop.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, format!("CPU startup cancelled during {stage}")));
+            }
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn local_timestamp() -> String {
     unsafe {
         let mut t: libc::time_t = 0;
@@ -1004,6 +1050,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let cpu_guard = CpuThreadGuard {
+        stop: Arc::clone(&cpu_stop),
+        lockstep_coord: lockstep_coord.clone(),
+        handles: cpu_threads,
+    };
+
     let mut load_options = LoadOptions::default();
     apply_engram_load_options(&mut load_options, engram_storage, engram_cache_gib, engram_workers)?;
     if let Some(st) = engram_storage {
@@ -1028,41 +1080,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let progress = StartupProgress::stderr();
     let device_ordinals: Vec<i32> = devices.iter().map(|&d| d as i32).collect();
     let owner = unsafe { NativeModel::load(authorized, &device_ordinals, &load_options, &progress)? };
+    // Rebind after `owner` so CPU workers stop and join before CUDA mappings drop.
+    // The earlier guard also covers errors while applying options or loading the Core.
+    let mut cpu_guard = cpu_guard;
+
     if console_telemetry {
         eprintln!("[{}] Load weight begin (MTP draft + CUDA graphs ready)", local_timestamp());
         eprintln!("[{}] KV Cache is allocated (native paged KV)", local_timestamp());
         eprintln!("[{}] CUDA graph begin (static Ignition Core mapped)", local_timestamp());
     }
-    struct CpuThreadGuard {
-        stop: Arc<AtomicBool>,
-        lockstep_coord: Option<Arc<LockstepSwapCoordinator>>,
-        handles: Vec<thread::JoinHandle<()>>,
-    }
-    impl CpuThreadGuard {
-        fn stop_and_join(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            if let Some(ref coord) = self.lockstep_coord {
-                coord.cancel();
-            }
-            for h in self.handles.drain(..) {
-                let _ = h.join();
-            }
-        }
-    }
-    impl Drop for CpuThreadGuard {
-        fn drop(&mut self) {
-            self.stop_and_join();
-        }
-    }
-
-    // Declared after `owner`, so reverse drop order stops/joins all CPU
-    // responders before `owner` destroys CUDA contexts and unmaps mailboxes.
-    let mut cpu_guard = CpuThreadGuard {
-        stop: Arc::clone(&cpu_stop),
-        lockstep_coord: lockstep_coord.clone(),
-        handles: cpu_threads,
-    };
-
     let mut manifests = owner.manifests()?;
     if manifests.len() != tp_world {
         return Err(format!(
@@ -1133,12 +1159,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         // Wait for all per-rank XFW pool loaders to finish before exposing HTTP server
-        while rank_slots.iter().any(|s| !s.pool_ready.load(Ordering::Acquire)) {
-            if rank_slots.iter().any(|s| s.pool_failed.load(Ordering::Acquire)) {
-                return Err("XFW CPU pool load failed".into());
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        wait_for_cpu_startup(&cpu_stop, "XFW pool loading", || (
+            rank_slots.iter().all(|s| s.pool_ready.load(Ordering::Acquire)),
+            rank_slots.iter().any(|s| s.pool_failed.load(Ordering::Acquire)),
+        ))?;
         // Publish optional Phase 3 `xflare_stage_slab` & `xflare_mailbox` for every rank
         for (rank, m) in manifests.iter().enumerate() {
             let (mb_idx, _fb, stg_idx_opt) = rank_buf_info[rank];
@@ -1163,11 +1187,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rank_slots[rank].mb_addr.store(mb_desc.address, Ordering::Release);
         }
         // Wait for eager CUDA stream + DMA slab registration on every rank while GPUs are 100% idle!
-        while rank_slots.iter().any(|s| !s.cuda_ready.load(Ordering::Acquire))
-            && !cpu_stop.load(Ordering::Acquire)
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_cpu_startup(&cpu_stop, "CUDA registration", || (
+            rank_slots.iter().all(|s| s.cuda_ready.load(Ordering::Acquire)),
+            rank_slots.iter().any(|s| s.pool_failed.load(Ordering::Acquire)),
+        ))?;
         // Replace export-time GPU-stub durations (~3 ms without CPU MoE) on speculative/decode graphs
         // with physics-derived monotonic hybrid priors so Helios never starves c=2 lanes on uncalibrated
         // stub shapes; Helios automatically overwrites each shape with live hardware measurements once executed.
@@ -1461,7 +1484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
     }
 
-    while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
+    while !STOP.load(Ordering::Relaxed) && !cpu_stop.load(Ordering::Acquire) && server.wait(Duration::from_millis(250)) {}
 
     eprintln!("[xflare-serve] Shutting down...");
     telemetry_stop.store(true, Ordering::SeqCst);
@@ -1573,6 +1596,44 @@ mod tests {
         );
         assert!(validate_core_mailbox_abi(&p_sz).unwrap_err().contains("XFlareMailbox struct size"));
         let _ = fs::remove_file(p_sz);
+    }
+
+    #[test]
+    fn test_cpu_startup_rejects_cancellation_even_when_ready() {
+        let stop = AtomicBool::new(true);
+        assert_eq!(wait_for_cpu_startup(&stop, "test", || (true, false)).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        let stop = AtomicBool::new(false);
+        assert_eq!(wait_for_cpu_startup(&stop, "test", || {
+            stop.store(true, Ordering::Release);
+            (true, false)
+        }).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn test_cpu_startup_waits_for_all_ranks_and_reports_failure() {
+        let stop = AtomicBool::new(false);
+        let mut polls = 0;
+        wait_for_cpu_startup(&stop, "test", || {
+            polls += 1;
+            (polls == 2, false)
+        }).unwrap();
+        assert_eq!(polls, 2);
+        assert!(wait_for_cpu_startup(&stop, "test", || (true, true)).is_err());
+    }
+
+    #[test]
+    fn test_cpu_thread_guard_cancels_and_joins_waiting_peer() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 8, 2, 1);
+        let coordinator = Arc::new(LockstepSwapCoordinator::new(cfg, vec![vec![0, 1]]).unwrap());
+        let peer = Arc::clone(&coordinator);
+        let worker = thread::spawn(move || {
+            assert_eq!(peer.propose_and_wait_step(0, 0, &[], true).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        });
+        drop(CpuThreadGuard {
+            stop: Arc::clone(&stop), lockstep_coord: Some(coordinator), handles: vec![worker],
+        });
+        assert!(stop.load(Ordering::Acquire));
     }
 
     #[test]

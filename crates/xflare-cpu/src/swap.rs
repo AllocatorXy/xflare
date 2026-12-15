@@ -922,6 +922,11 @@ impl DynamicHotSwapper {
         self.max_swaps_per_step > 0 && !self.driver_failed
     }
 
+    /// A lockstep rank must own its CUDA driver before any peer can serve.
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.is_enabled() && self.driver.is_some()
+    }
+
     /// Return `(active_elastic_slots, total_elastic_slots)` across all layers.
     pub fn elastic_active_counts(&self) -> (usize, usize) {
         let mut active = 0usize;

@@ -8,6 +8,54 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashSet;
 use std::io;
 use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Keep a lockstep participant's lifetime tied to every peer and to server startup.
+/// A failed or exiting rank must release peers before its CUDA resources are dropped.
+pub(crate) struct WorkerGuard<'a> {
+    stop: &'a AtomicBool,
+    coordinator: Option<&'a LockstepSwapCoordinator>,
+}
+
+impl<'a> WorkerGuard<'a> {
+    pub(crate) fn new(stop: &'a AtomicBool, coordinator: Option<&'a LockstepSwapCoordinator>) -> Self {
+        Self { stop, coordinator }
+    }
+
+    fn cancel(&self) {
+        if let Some(coordinator) = self.coordinator {
+            self.stop.store(true, Ordering::Release);
+            coordinator.cancel();
+        }
+    }
+
+    pub(crate) fn publish_cuda_ready(
+        &self,
+        swap_initialized: bool,
+        ready: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        if self.coordinator.is_some() && !swap_initialized {
+            self.cancel();
+            return Err(io::Error::other("required lockstep swap driver initialization failed"));
+        }
+        if self.stop.load(Ordering::Acquire)
+            || self.coordinator.is_some_and(|c| c.mu.lock().unwrap().cancelled)
+        {
+            self.cancel();
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "CPU worker startup cancelled"));
+        }
+        if let Some(ready) = ready {
+            ready.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 /// Configuration for [`LockstepSwapCoordinator`].
 #[derive(Clone, Debug)]
@@ -688,6 +736,48 @@ mod tests {
             );
             slot_maps[cmd.layer][cmd.slot] = cmd.new_eid;
         }
+    }
+
+    #[test]
+    fn test_failed_rank_registration_cancels_healthy_peer() {
+        let cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 8, 2, 1);
+        let coordinator = Arc::new(LockstepSwapCoordinator::new(cfg, vec![vec![0, 1]]).unwrap());
+        let stop = AtomicBool::new(false);
+        let ready = AtomicBool::new(false);
+        let peer = Arc::clone(&coordinator);
+        let waiter = thread::spawn(move || peer.propose_and_wait_step(0, 0, &[], true));
+        let worker = WorkerGuard::new(&stop, Some(&coordinator));
+        assert!(worker.publish_cuda_ready(false, Some(&ready)).is_err());
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(waiter.join().unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn test_worker_exit_and_cancelled_startup_never_publish_ready() {
+        let cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 8, 2, 1);
+        let coordinator = LockstepSwapCoordinator::new(cfg, vec![vec![0, 1]]).unwrap();
+        let stop = AtomicBool::new(false);
+        {
+            let _worker = WorkerGuard::new(&stop, Some(&coordinator));
+        }
+        let ready = AtomicBool::new(false);
+        let worker = WorkerGuard::new(&stop, Some(&coordinator));
+        assert_eq!(worker.publish_cuda_ready(true, Some(&ready)).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!ready.load(Ordering::Acquire));
+        assert_eq!(coordinator.propose_and_wait_step(1, 0, &[], true).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn test_tp1_or_disabled_swaps_allow_optional_driver_failure() {
+        let stop = AtomicBool::new(false);
+        let ready = AtomicBool::new(false);
+        {
+            let worker = WorkerGuard::new(&stop, None);
+            worker.publish_cuda_ready(false, Some(&ready)).unwrap();
+        }
+        assert!(ready.load(Ordering::Acquire));
+        assert!(!stop.load(Ordering::Acquire));
     }
 
     #[test]

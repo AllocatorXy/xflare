@@ -5339,6 +5339,10 @@ impl HostExpertEngine {
         stop: &AtomicBool,
         cfg: MailboxServeConfig,
     ) {
+        let worker_guard = lockstep_swap::WorkerGuard::new(
+            stop,
+            cfg.lockstep_swap.as_ref().map(|(_, coordinator)| coordinator.as_ref()),
+        );
         let h = self.exec.geom.hidden;
         let num_experts = self.exec.geom.num_experts;
         let num_layers = cfg.num_layers.max(1);
@@ -5489,8 +5493,11 @@ impl HostExpertEngine {
         } else {
             None
         };
-        if let Some(ref flag) = cfg.cuda_ready {
-            flag.store(true, Ordering::Release);
+        if let Err(error) = worker_guard.publish_cuda_ready(
+            swapper.is_initialized(), cfg.cuda_ready.as_deref(),
+        ) {
+            eprintln!("[xflare-cpu] FATAL: {error}");
+            return;
         }
         // Pre-allocate scratch arrays ONCE outside hot loop (avoids stack memset on every decode layer!)
         let mut miss_local_eids = vec![0u16; mailbox::MAX_MAILBOX_ROUTES_V9];
