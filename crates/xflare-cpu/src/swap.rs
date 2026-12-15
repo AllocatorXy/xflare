@@ -1137,11 +1137,12 @@ impl DynamicHotSwapper {
         let Some(drv) = self.driver.as_ref() else { return };
         let st = &mut self.layers[layer];
         if st.desc.is_none() {
-            let s_base = (layer_desc.hot_slots as usize).min(MAX_HOT_SLOTS_TRACKED);
+            // The mailbox only counts hits for a prefix of slots. Residency and DMA
+            // addressing must retain every physical slot advertised by the Core.
+            let s_base = layer_desc.hot_slots as usize;
             let s_elas = elastic_desc
                 .map(|ed| ed.hot_slots as usize)
-                .unwrap_or(0)
-                .min(MAX_HOT_SLOTS_TRACKED.saturating_sub(s_base));
+                .unwrap_or(0);
             let s = s_base + s_elas;
             let mut gpu_map = vec![-1i32; self.num_experts];
             if !drv.read_hot_slot_map(layer_desc.hot_slot_map_ptr, &mut gpu_map) {
@@ -1187,7 +1188,7 @@ impl DynamicHotSwapper {
             }
         } else if st.elastic_desc.is_none() {
             if let Some(ed) = elastic_desc {
-                let s_elas = (ed.hot_slots as usize).min(MAX_HOT_SLOTS_TRACKED.saturating_sub(st.base_hot_slots));
+                let s_elas = ed.hot_slots as usize;
                 if s_elas > 0 {
                     let new_tot = st.base_hot_slots + s_elas;
                     st.slot_to_eid.resize(new_tot, -1);
@@ -1223,8 +1224,7 @@ impl DynamicHotSwapper {
             }
         }
         if has_hot_hits {
-            for slot in 0..st.hot_slots {
-                let c = hot_hits[slot];
+            for (slot, &c) in hot_hits.iter().take(st.hot_slots).enumerate() {
                 if c > 0 {
                     self.total_hot_hits += c as u64;
                     let eid = st.slot_to_eid[slot];
