@@ -4499,6 +4499,82 @@ mod tests {
     }
 
     #[test]
+    fn test_lockstep_tail_slots_beyond_hit_counters_complete_exclusive_pipeline() {
+        let geom = MoeGeometry { hidden: 32, inter: 32, num_experts: 384, act: GatedAct::SwiGlu };
+        let hot_slots = 144;
+        let initial: Vec<u16> = (0..hot_slots as u16).collect();
+        let mut cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 384, hot_slots, 4);
+        cfg.use_doorkeeper = false;
+        cfg.swap_bias = 0.05;
+        cfg.swap_ratio = 1.05;
+        let coordinator = LockstepSwapCoordinator::new(cfg, vec![initial.clone()]).unwrap();
+        let run_rank = |rank| {
+            struct CancelOnPanic<'a>(&'a LockstepSwapCoordinator);
+            impl Drop for CancelOnPanic<'_> {
+                fn drop(&mut self) {
+                    if thread::panicking() { self.0.cancel(); }
+                }
+            }
+            let _guard = CancelOnPanic(&coordinator);
+            let mut cold: Vec<i32> = (hot_slots as i32..384).collect();
+            cold.resize(cold.len().div_ceil(32) * 32, -1);
+            let tables = HostRankTables::new(geom, ExpertFormat::Mxfp4Block32, 384,
+                &(0..hot_slots).collect::<Vec<_>>(),
+                &cold.chunks(32).map(|tile| tile.to_vec()).collect::<Vec<_>>());
+            let (desc, tiles) = tables.descriptors();
+            let slab_bytes = StageSlabLayout::for_geometry(geom, 1).slab_bytes;
+            let mut swapper = DynamicHotSwapper::new(geom, 1, 384, 0, slab_bytes);
+            swapper.max_swaps_per_step = 4;
+            swapper.set_vram_exclusive(true);
+            swapper.driver = Some(CudaDriver::new_host_mock_for_test(slab_bytes, 16));
+            // Exercise the production initializer with the unchanged ABI's 128 counters.
+            swapper.observe_layer_planes(0, desc, &tiles, true, &[1; MAX_HOT_SLOTS_TRACKED], &[]);
+            let observations = [LayerObservation {
+                layer: 0, hot_hit_eids: (0..MAX_HOT_SLOTS_TRACKED as u16).collect(),
+                miss_eids: vec![144; 8], cpu_us: 250.0,
+                ram_resident_mask: Some((0..384).map(|e| e >= hot_slots).collect()),
+            }];
+            let plan = coordinator.propose_and_wait_step_with_capacity(rank, 0, &observations,
+                true, &swapper.lockstep_layer_capacities(&[4])).unwrap();
+            assert_eq!(plan.commands, vec![LockstepSwapCmd {
+                layer: 0, slot: MAX_HOT_SLOTS_TRACKED, old_eid: MAX_HOT_SLOTS_TRACKED as u16, new_eid: 144,
+            }]);
+            // Before the fix both ranks reject this agreed plan: local state was truncated to 128.
+            swapper.enqueue_lockstep_stage1_cmds(&plan.commands, None, |_| Some(0), |_, _| {}).unwrap();
+            coordinator.barrier_step_done(rank, 0).unwrap();
+            assert_eq!(swapper.layers[0].slot_to_eid, (0..hot_slots as i32).collect::<Vec<_>>());
+            assert_eq!(swapper.layers[0].base_hot_slots, hot_slots);
+            let ram = RefCell::new((0..384).map(|e| e >= hot_slots).collect::<Vec<_>>());
+            let door = AtomicU64::new(1);
+            let mut miss = vec![vec![0.0; 384]];
+            for _ in 0..4 {
+                swapper.advance_inflight_swaps_tiered_with_elastic(&door, 1, None, &mut miss, false,
+                    |_, _| {}, |_, e| ram.borrow()[e],
+                    |_, old, _, _| { assert!(!ram.borrow()[old]); ram.borrow_mut()[old] = true; },
+                    |_, new| { assert!(ram.borrow()[new]); ram.borrow_mut()[new] = false; });
+                tables.assert_valid_state(true);
+            }
+            assert!(swapper.all_queues_idle());
+            assert_eq!(swapper.total_swaps, 1);
+            tables.assert_valid_state(false);
+            for e in 0..384 {
+                assert_eq!(ram.borrow()[e], tables.hot_slot_map[e] < 0, "rank={rank} eid={e} RAM ownership");
+            }
+            for (slot, &eid) in coordinator.snapshot_slot_map(0).iter().enumerate() {
+                assert_eq!(tables.hot_slot_map[eid as usize], slot as i32);
+                assert_eq!(swapper.layers[0].slot_to_eid[slot], eid as i32);
+            }
+            (tables.hot_slot_map, tables.tile_eids, tables.tile_maps)
+        };
+        let (left, right) = thread::scope(|scope| {
+            let peer = scope.spawn(|| run_rank(0));
+            let right = run_rank(1);
+            (peer.join().unwrap(), right)
+        });
+        assert_eq!(left, right);
+    }
+
+    #[test]
     fn test_lockstep_enqueue_reports_missing_ram_slot_instead_of_skipping_command() {
         let geom = MoeGeometry { hidden: 256, inter: 128, num_experts: 12, act: GatedAct::SwiGlu };
         let tables = HostRankTables::new(geom, ExpertFormat::Mxfp4Block32, 12, &[0, 1, 2, 3], &[
