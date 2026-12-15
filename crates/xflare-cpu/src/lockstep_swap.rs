@@ -1010,6 +1010,35 @@ mod tests {
     }
 
     #[test]
+    fn test_active_cancel_releases_done_barrier_after_agreement() {
+        let cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 8, 2, 1);
+        let coordinator = Arc::new(LockstepSwapCoordinator::new(cfg, vec![vec![0, 1]]).unwrap());
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| coordinator.propose_and_wait_step(0, 0, &[], false).unwrap());
+            coordinator.propose_and_wait_step(1, 0, &[], false).unwrap();
+            peer.join().unwrap();
+        });
+        let peer = Arc::clone(&coordinator);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || {
+            tx.send(peer.barrier_step_done(0, 0)).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !coordinator.mu.lock().unwrap().done.arrived[0] {
+            if Instant::now() >= deadline {
+                coordinator.cancel();
+                panic!("peer never entered done barrier");
+            }
+            thread::yield_now();
+        }
+        coordinator.cancel();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        waiter.join().unwrap();
+        assert_eq!(coordinator.barrier_step_done(1, 0).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(coordinator.propose_and_wait_step(0, 1, &[], true).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
     fn test_cancel_unblocks_waiter_under_100ms() {
         let cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 16, 4, 1);
         let coord = Arc::new(LockstepSwapCoordinator::new(cfg, vec![vec![0, 1, 2, 3]]).unwrap());

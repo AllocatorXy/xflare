@@ -5305,7 +5305,7 @@ impl HostExpertEngine {
                         alloc_swap_ram_slot,
                         free_swap_ram_slot,
                     ) {
-                        eprintln!("[xflare-lockstep] rank={rank} cannot enqueue agreed plan: {error}");
+                        eprintln!("[xflare-lockstep] rank={rank} step={step} cannot enqueue agreed plan (commands={}): {error}", plan.commands.len());
                         stop.store(true, Ordering::Release);
                         coord.cancel();
                         return false;

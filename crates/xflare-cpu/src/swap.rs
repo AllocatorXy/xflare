@@ -1968,7 +1968,11 @@ impl DynamicHotSwapper {
                 || !seen_slots.insert((command.layer, command.slot))
                 || !seen_candidates.insert((command.layer, new))
             {
-                return Err(std::io::Error::other("lockstep command does not match local slot state"));
+                return Err(std::io::Error::other(format!(
+                    "lockstep command does not match local slot state: layer={} slot={} old_eid={old} new_eid={new} hot_slots={} base_hot_slots={} local_slot_eid={:?} local_old_slot={:?} local_new_slot={:?}",
+                    command.layer, command.slot, state.hot_slots, state.base_hot_slots,
+                    state.slot_to_eid.get(command.slot), state.eid_to_slot.get(old), state.eid_to_slot.get(new),
+                )));
             }
             per_layer[command.layer] += 1;
             if per_layer[command.layer] > capacities[command.layer] {
@@ -4743,6 +4747,38 @@ mod tests {
             assert!(panic.downcast_ref::<String>().unwrap().contains("invalid physical hot-slot counts"));
             assert!(swapper.layers[0].desc.is_none());
             assert!(swapper.layers[0].slot_to_eid.is_empty());
+            tables.assert_valid_state(false);
+        }
+    }
+
+    #[test]
+    fn test_lockstep_invalid_plan_is_diagnostic_and_rejected_before_any_enqueue() {
+        let geom = MoeGeometry { hidden: 32, inter: 32, num_experts: 384, act: GatedAct::SwiGlu };
+        let mut cold: Vec<i32> = (144..384).collect();
+        cold.resize(256, -1);
+        let tables = HostRankTables::new(geom, ExpertFormat::Mxfp4Block32, 384,
+            &(0..144).collect::<Vec<_>>(),
+            &cold.chunks(32).map(|tile| tile.to_vec()).collect::<Vec<_>>());
+        let (desc, tiles) = tables.descriptors();
+        let slab_bytes = StageSlabLayout::for_geometry(geom, 1).slab_bytes;
+        let mut swapper = DynamicHotSwapper::new(geom, 1, 384, 4, slab_bytes);
+        swapper.driver = Some(CudaDriver::new_host_mock_for_test(slab_bytes, 8));
+        swapper.observe_layer_planes(0, desc, &tiles, true, &[1; MAX_HOT_SLOTS_TRACKED], &[]);
+        let valid_tail = LockstepSwapCmd { layer: 0, slot: 128, old_eid: 128, new_eid: 144 };
+        for invalid in [
+            LockstepSwapCmd { slot: 144, old_eid: 143, new_eid: 145, ..valid_tail },
+            LockstepSwapCmd { old_eid: 127, new_eid: 145, ..valid_tail },
+            LockstepSwapCmd { slot: 129, old_eid: 129, new_eid: 143, ..valid_tail },
+            valid_tail,
+        ] {
+            let error = swapper.enqueue_lockstep_stage1_cmds(&[valid_tail, invalid], None,
+                |_| panic!("validation must precede allocation"), |_, _| {}).unwrap_err();
+            let diagnostic = error.to_string();
+            for field in ["layer=0", "hot_slots=144", "base_hot_slots=144", "local_slot_eid=", "local_new_slot="] {
+                assert!(diagnostic.contains(field), "missing {field}: {diagnostic}");
+            }
+            assert!(swapper.all_queues_idle());
+            assert_eq!(swapper.layers[0].slot_to_eid, (0..144).collect::<Vec<i32>>());
             tables.assert_valid_state(false);
         }
     }
