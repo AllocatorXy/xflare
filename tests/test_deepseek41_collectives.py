@@ -133,8 +133,13 @@ class DeepSeek41CollectiveConfigTests(unittest.TestCase):
                 torch.testing.assert_close(b.view(torch.uint8), weight[:, c0:c1])
                 torch.testing.assert_close(sb.view(torch.uint8), scale[:, c0 // 2:c1 // 2])
                 self.assertEqual(loader._overlay_applied, 2)
-                self.assertIs(pack.call_args.args[2], b)
-                self.assertIs(pack.call_args.args[3], sb)
+                packed_weight, packed_scale = pack.call_args.args[2:4]
+                self.assertEqual(packed_weight.dtype, torch.float8_e4m3fn)
+                self.assertEqual(packed_scale.dtype, torch.float8_e8m0fnu)
+                self.assertEqual(packed_weight.shape, (2, 4))
+                self.assertEqual(packed_scale.shape, (1, 2))
+                torch.testing.assert_close(packed_weight.view(torch.uint8), weight[:, c0:c1])
+                torch.testing.assert_close(packed_scale.view(torch.uint8), scale[:, c0 // 2:c1 // 2])
                 loader._session.flush.assert_called_once()
         self.assertFalse(torch.cuda.is_initialized())
 
