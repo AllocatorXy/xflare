@@ -477,6 +477,25 @@ class XFlareTP1Config(BasePreparationConfig):
     context_recall: bool = False
     include_vision: bool = False
 
+    def __post_init__(self) -> None:
+        if self.parameters.tiered_moe_offload.enabled:
+            raise ValueError("XFlare exports use HybridMoeRuntime instead of upstream tiered MoE offload")
+        if self.parameters.packed_prefill:
+            raise ValueError("XFlare exports do not support upstream packed prefill graphs")
+
+    @property
+    def tiered_moe_offload(self):
+        return self.parameters.tiered_moe_offload
+
+    @property
+    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        # The XFlare graph catalog exports one-request prefill graphs.
+        return ()
+
+    @property
+    def packed_prefill_max_tokens(self) -> int:
+        return 0
+
     @property
     def native_dense_activations(self) -> bool:
         return self.parameters.native_dense_activations.enabled
