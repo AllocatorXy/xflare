@@ -8,6 +8,54 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashSet;
 use std::io;
 use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Keep a lockstep participant's lifetime tied to every peer and to server startup.
+/// A failed or exiting rank must release peers before its CUDA resources are dropped.
+pub(crate) struct WorkerGuard<'a> {
+    stop: &'a AtomicBool,
+    coordinator: Option<&'a LockstepSwapCoordinator>,
+}
+
+impl<'a> WorkerGuard<'a> {
+    pub(crate) fn new(stop: &'a AtomicBool, coordinator: Option<&'a LockstepSwapCoordinator>) -> Self {
+        Self { stop, coordinator }
+    }
+
+    fn cancel(&self) {
+        if let Some(coordinator) = self.coordinator {
+            self.stop.store(true, Ordering::Release);
+            coordinator.cancel();
+        }
+    }
+
+    pub(crate) fn publish_cuda_ready(
+        &self,
+        swap_initialized: bool,
+        ready: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        if self.coordinator.is_some() && !swap_initialized {
+            self.cancel();
+            return Err(io::Error::other("required lockstep swap driver initialization failed"));
+        }
+        if self.stop.load(Ordering::Acquire)
+            || self.coordinator.is_some_and(|c| c.mu.lock().unwrap().cancelled)
+        {
+            self.cancel();
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "CPU worker startup cancelled"));
+        }
+        if let Some(ready) = ready {
+            ready.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 /// Configuration for [`LockstepSwapCoordinator`].
 #[derive(Clone, Debug)]
@@ -25,6 +73,15 @@ pub struct LockstepSwapConfig {
     pub min_strikes: u32,
     pub use_doorkeeper: bool,
     pub gpu_guard_us: f32,
+    pub burst_max_swaps: usize,
+    pub burst_per_layer: usize,
+    pub burst_hit_drop: f32,
+    pub burst_max_steps: u32,
+    pub burst_cooldown_steps: u32,
+    pub burst_ema_decay: f32,
+    pub burst_ratio: f32,
+    pub burst_bias: f32,
+    pub burst_max_tokens: usize,
 }
 
 impl LockstepSwapConfig {
@@ -50,6 +107,15 @@ impl LockstepSwapConfig {
             min_strikes: 1,
             use_doorkeeper: true,
             gpu_guard_us: 170.0,
+            burst_max_swaps: 0,
+            burst_per_layer: 4,
+            burst_hit_drop: 0.055,
+            burst_max_steps: 32,
+            burst_cooldown_steps: 24,
+            burst_ema_decay: 0.90,
+            burst_ratio: 1.15,
+            burst_bias: 0.45,
+            burst_max_tokens: 12,
         }
     }
 
@@ -162,6 +228,119 @@ impl Default for NormalizedLayerObs {
 struct RankProposal {
     layers: Vec<NormalizedLayerObs>,
     ready_to_swap: bool,
+    layer_capacities: Vec<usize>,
+    step_tokens: usize,
+    step_hot_hits: u64,
+}
+
+struct BurstState {
+    recent_hit_ema: f32,
+    settled_hit_ema: f32,
+    zipf_floor: f32,
+    active: bool,
+    steps_run: u32,
+    cooldown_rem: u32,
+    total_steps_obs: u64,
+    total_burst_steps: u64,
+    total_burst_episodes: u64,
+}
+
+impl BurstState {
+    fn new(cfg: &LockstepSwapConfig) -> Self {
+        let s_first = cfg.hot_slots_per_layer.iter().copied().find(|&s| s > 0).unwrap_or(0);
+        let zipf_floor = if s_first > 0 && cfg.num_experts > 0 {
+            let hr = (s_first as f32 / cfg.num_experts as f32).clamp(0.01, 0.99);
+            hr.powf(0.22).clamp(0.25, 0.95)
+        } else {
+            0.0
+        };
+        Self {
+            recent_hit_ema: -1.0,
+            settled_hit_ema: -1.0,
+            zipf_floor,
+            active: false,
+            steps_run: 0,
+            cooldown_rem: 0,
+            total_steps_obs: 0,
+            total_burst_steps: 0,
+            total_burst_episodes: 0,
+        }
+    }
+
+    fn update(
+        &mut self,
+        cfg: &LockstepSwapConfig,
+        step_hot_hits: u64,
+        step_cold_misses: u64,
+        step_tokens: usize,
+    ) {
+        let tot = step_hot_hits + step_cold_misses;
+        if tot == 0 {
+            return;
+        }
+        let step_hit = (step_hot_hits as f32) / (tot as f32);
+        self.total_steps_obs = self.total_steps_obs.saturating_add(1);
+
+        // Multi-session wide batches naturally mix distinct domains; pause burst and hold steady swaps.
+        if cfg.burst_max_tokens > 0 && step_tokens > cfg.burst_max_tokens {
+            self.active = false;
+            self.steps_run = 0;
+            return;
+        }
+
+        if self.recent_hit_ema < 0.0 {
+            self.recent_hit_ema = step_hit;
+        } else {
+            self.recent_hit_ema = self.recent_hit_ema * 0.85 + step_hit * 0.15;
+        }
+        if self.settled_hit_ema < 0.0 {
+            self.settled_hit_ema = self.zipf_floor.max(step_hit);
+        }
+
+        if cfg.burst_max_swaps <= cfg.max_swaps_per_step {
+            self.active = false;
+            return;
+        }
+
+        let target_low = (self.settled_hit_ema - cfg.burst_hit_drop).max(0.10);
+        let sharp_drop = (self.settled_hit_ema - (cfg.burst_hit_drop * 1.8).max(0.09)).max(0.05);
+        let target_high = (self.settled_hit_ema - 0.012).min(0.96);
+
+        if self.active {
+            self.steps_run = self.steps_run.saturating_add(1);
+            self.total_burst_steps += 1;
+            if self.recent_hit_ema >= target_high {
+                self.active = false;
+                self.steps_run = 0;
+                self.cooldown_rem = 0;
+                self.settled_hit_ema = self.settled_hit_ema.max(self.recent_hit_ema);
+            } else if self.steps_run >= cfg.burst_max_steps {
+                self.active = false;
+                self.steps_run = 0;
+                self.cooldown_rem = cfg.burst_cooldown_steps;
+                self.settled_hit_ema = self.recent_hit_ema;
+            }
+        } else {
+            if self.recent_hit_ema > self.settled_hit_ema {
+                self.settled_hit_ema = self.settled_hit_ema * 0.94 + self.recent_hit_ema * 0.06;
+            } else {
+                self.settled_hit_ema = self.settled_hit_ema * 0.995 + self.recent_hit_ema * 0.005;
+            }
+            if self.cooldown_rem > 0 {
+                self.cooldown_rem -= 1;
+                if self.recent_hit_ema < sharp_drop {
+                    self.active = true;
+                    self.steps_run = 0;
+                    self.cooldown_rem = 0;
+                    self.total_burst_episodes += 1;
+                }
+            } else if self.recent_hit_ema < target_low {
+                self.active = true;
+                self.steps_run = 0;
+                self.total_burst_episodes += 1;
+            }
+        }
+    }
 }
 
 struct LayerSwapState {
@@ -251,6 +430,7 @@ struct CoordinatorInner {
     propose: ProposeState,
     done: DoneBarrierState,
     layers: Vec<LayerSwapState>,
+    burst: BurstState,
 }
 
 /// Process-local lockstep GPU hot-slot coordinator shared across `TP` rank worker threads.
@@ -278,12 +458,14 @@ impl LockstepSwapCoordinator {
             .iter()
             .map(|slots| LayerSwapState::new(cfg.num_experts, slots))
             .collect();
+        let burst = BurstState::new(&cfg);
         Ok(Self {
             mu: Mutex::new(CoordinatorInner {
                 cancelled: false,
                 propose: ProposeState::new(cfg.tp_size),
                 done: DoneBarrierState::new(cfg.tp_size),
                 layers,
+                burst,
             }),
             cfg,
             cv: Condvar::new(),
@@ -339,6 +521,47 @@ impl LockstepSwapCoordinator {
         observations: &[LayerObservation],
         ready_to_swap: bool,
     ) -> io::Result<LockstepStepPlan> {
+        self.propose_and_wait_step_with_capacity(
+            rank, step, observations, ready_to_swap,
+            &vec![self.cfg.max_per_layer; self.cfg.num_layers],
+        )
+    }
+
+    /// Bound a common plan by every rank's currently available per-layer swap resources.
+    pub fn propose_and_wait_step_with_capacity(
+        &self,
+        rank: usize,
+        step: u64,
+        observations: &[LayerObservation],
+        ready_to_swap: bool,
+        layer_capacities: &[usize],
+    ) -> io::Result<LockstepStepPlan> {
+        let step_hot_hits: u64 = observations.iter().map(|o| o.hot_hit_eids.len() as u64).sum();
+        self.propose_and_wait_step_with_metrics(
+            rank,
+            step,
+            observations,
+            ready_to_swap,
+            layer_capacities,
+            0,
+            step_hot_hits,
+        )
+    }
+
+    /// Submit one rank's step observations together with step token count and exact hot-hit count.
+    pub fn propose_and_wait_step_with_metrics(
+        &self,
+        rank: usize,
+        step: u64,
+        observations: &[LayerObservation],
+        ready_to_swap: bool,
+        layer_capacities: &[usize],
+        step_tokens: usize,
+        step_hot_hits: u64,
+    ) -> io::Result<LockstepStepPlan> {
+        if layer_capacities.len() != self.cfg.num_layers {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "lockstep capacity count does not match layers"));
+        }
         if rank >= self.cfg.tp_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -378,13 +601,22 @@ impl LockstepSwapCoordinator {
         g.propose.proposals[rank] = Some(RankProposal {
             layers: norm_obs,
             ready_to_swap,
+            layer_capacities: layer_capacities.to_vec(),
+            step_tokens,
+            step_hot_hits,
         });
 
         let all_arrived = g.propose.proposals.iter().all(|p| p.is_some());
         if all_arrived {
             let plan = {
                 let inner = &mut *g;
-                compute_step_plan(&self.cfg, step, &inner.propose.proposals, &mut inner.layers)
+                compute_step_plan(
+                    &self.cfg,
+                    step,
+                    &inner.propose.proposals,
+                    &mut inner.layers,
+                    &mut inner.burst,
+                )
             };
             g.propose.ready_plan = Some(plan);
             g.propose.readers_left = self.cfg.tp_size;
@@ -479,6 +711,12 @@ impl LockstepSwapCoordinator {
         self.cv.notify_all();
     }
 
+    /// Returns `(total_burst_steps, total_burst_episodes)` observed by the coordinator.
+    pub fn burst_stats(&self) -> (u64, u64) {
+        let g = self.mu.lock().unwrap();
+        (g.burst.total_burst_steps, g.burst.total_burst_episodes)
+    }
+
     /// Returns a snapshot of the canonical `[hot_slots]` expert IDs for `layer`.
     pub fn snapshot_slot_map(&self, layer: usize) -> Vec<u16> {
         let g = self.mu.lock().unwrap();
@@ -495,10 +733,34 @@ fn compute_step_plan(
     step: u64,
     proposals: &[Option<RankProposal>],
     layers: &mut [LayerSwapState],
+    burst: &mut BurstState,
 ) -> LockstepStepPlan {
     let all_ready = proposals
         .iter()
         .all(|p| p.as_ref().is_some_and(|rp| rp.ready_to_swap));
+
+    let p0 = proposals[0].as_ref().unwrap();
+    let step_hot_hits = p0.step_hot_hits;
+    let step_cold_misses: u64 = p0.layers.iter().map(|l| l.miss_eids.len() as u64).sum();
+    burst.update(cfg, step_hot_hits, step_cold_misses, p0.step_tokens);
+
+    let eff_decay = if burst.active {
+        cfg.ema_decay.min(cfg.burst_ema_decay)
+    } else {
+        cfg.ema_decay
+    };
+    let eff_max_swaps = if burst.active {
+        cfg.burst_max_swaps.max(cfg.max_swaps_per_step)
+    } else {
+        cfg.max_swaps_per_step
+    };
+    let eff_per_layer = if burst.active {
+        cfg.burst_per_layer.max(cfg.max_per_layer)
+    } else {
+        cfg.max_per_layer
+    };
+    let eff_ratio = if burst.active { cfg.burst_ratio } else { cfg.swap_ratio };
+    let eff_bias = if burst.active { cfg.burst_bias } else { cfg.swap_bias };
 
     // Order-independent reduction of per-layer route histograms, timings, and cross-rank RAM intersection.
     let mut cands: Vec<(f32, usize, usize, u16, u16)> = Vec::new();
@@ -518,7 +780,7 @@ fn compute_step_plan(
         };
 
         for v in st.ema.iter_mut() {
-            *v *= cfg.ema_decay;
+            *v *= eff_decay;
         }
         for mask in st.cold_recent_steps.iter_mut() {
             *mask <<= 1;
@@ -578,11 +840,17 @@ fn compute_step_plan(
             }
         }
 
-        if !all_ready || st.hot_slots == 0 || cfg.max_per_layer == 0 || cfg.max_swaps_per_step == 0 {
+        if !all_ready || st.hot_slots == 0 || eff_per_layer == 0 || eff_max_swaps == 0 {
             continue;
         }
 
-        let cap = cfg.max_per_layer.min(st.hot_slots);
+        let available = proposals.iter()
+            .filter_map(|proposal| proposal.as_ref().map(|rank| rank.layer_capacities[l]))
+            .min().unwrap_or(0);
+        let cap = eff_per_layer.min(st.hot_slots).min(available);
+        if cap == 0 {
+            continue;
+        }
         cold_top.clear();
         hot_bot.clear();
         for e in 0..cfg.num_experts {
@@ -591,7 +859,14 @@ fn compute_step_plan(
             if slot < 0 {
                 let strikes_ok =
                     cfg.min_strikes <= 1 || st.cold_recent_steps[e].count_ones() >= cfg.min_strikes;
-                let dk_ok = !cfg.use_doorkeeper || st.lfu_sketch[e] >= 1;
+                let dk_ok = if !cfg.use_doorkeeper {
+                    true
+                } else if burst.active {
+                    st.lfu_sketch[e] >= 1
+                        || ((st.doorkeeper[e >> 6] & (1u64 << (e & 63))) != 0 && sc > eff_bias)
+                } else {
+                    st.lfu_sketch[e] >= 1
+                };
                 let ram_ok = proposals.iter().all(|p| {
                     p.as_ref().is_some_and(|rp| {
                         rp.layers[l]
@@ -600,7 +875,7 @@ fn compute_step_plan(
                             .is_none_or(|m| m[e])
                     })
                 });
-                if strikes_ok && dk_ok && ram_ok && sc > cfg.swap_bias {
+                if strikes_ok && dk_ok && ram_ok && sc > eff_bias {
                     cold_top.push((sc, e));
                 }
             } else {
@@ -632,14 +907,24 @@ fn compute_step_plan(
             let (c_sc, c_eid) = cold_top[k];
             let (h_sc, h_slot, h_eid) = hot_bot[k];
             let lfu_ok = !cfg.use_doorkeeper
+                || burst.active
                 || (st.lfu_sketch[c_eid] + 1 >= st.lfu_sketch[h_eid])
                 || (c_sc > h_sc * 1.8 + 1.5);
-            if lfu_ok && c_sc > h_sc * cfg.swap_ratio + cfg.swap_bias {
+            if lfu_ok && c_sc > h_sc * eff_ratio + eff_bias {
                 let gain = (c_sc - h_sc) * layer_prio;
                 cands.push((gain, l, h_slot, h_eid as u16, c_eid as u16));
-            } else if !cfg.use_doorkeeper {
+            } else if !cfg.use_doorkeeper || burst.active {
                 break;
             }
+        }
+    }
+
+    if all_ready && burst.active && burst.steps_run >= 12 && cands.len() <= cfg.max_swaps_per_step {
+        burst.active = false;
+        burst.steps_run = 0;
+        burst.cooldown_rem = cfg.burst_cooldown_steps / 2;
+        if burst.recent_hit_ema > 0.0 {
+            burst.settled_hit_ema = burst.recent_hit_ema;
         }
     }
 
@@ -651,7 +936,7 @@ fn compute_step_plan(
         CmpOrdering::Equal => a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)).then_with(|| a.4.cmp(&b.4)),
         other => other,
     });
-    cands.truncate(cfg.max_swaps_per_step);
+    cands.truncate(eff_max_swaps);
 
     let mut commands = Vec::with_capacity(cands.len());
     for (_gain, l, slot, old_eid, new_eid) in cands {
@@ -688,6 +973,69 @@ mod tests {
             );
             slot_maps[cmd.layer][cmd.slot] = cmd.new_eid;
         }
+    }
+
+    #[test]
+    fn test_rank_capacity_intersection_limits_plan_before_map_updates() {
+        let initial: Vec<u16> = (0..65).collect();
+        let mut cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 384, 65, 4);
+        cfg.use_doorkeeper = false;
+        cfg.swap_bias = 0.05;
+        cfg.swap_ratio = 1.05;
+        let coordinator = LockstepSwapCoordinator::new(cfg, vec![initial.clone()]).unwrap();
+        let observations = [LayerObservation {
+            layer: 0, hot_hit_eids: vec![],
+            miss_eids: vec![65; 8], cpu_us: 250.0, ram_resident_mask: None,
+        }];
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| coordinator.propose_and_wait_step_with_capacity(0, 0, &observations, true, &[3]).unwrap());
+            let plan = coordinator.propose_and_wait_step_with_capacity(1, 0, &observations, true, &[0]).unwrap();
+            assert!(plan.commands.is_empty());
+            assert_eq!(peer.join().unwrap(), plan);
+        });
+        assert_eq!(coordinator.snapshot_slot_map(0), initial);
+    }
+
+    #[test]
+    fn test_failed_rank_registration_cancels_healthy_peer() {
+        let cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 8, 2, 1);
+        let coordinator = Arc::new(LockstepSwapCoordinator::new(cfg, vec![vec![0, 1]]).unwrap());
+        let stop = AtomicBool::new(false);
+        let ready = AtomicBool::new(false);
+        let peer = Arc::clone(&coordinator);
+        let waiter = thread::spawn(move || peer.propose_and_wait_step(0, 0, &[], true));
+        let worker = WorkerGuard::new(&stop, Some(&coordinator));
+        assert!(worker.publish_cuda_ready(false, Some(&ready)).is_err());
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(waiter.join().unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn test_worker_exit_and_cancelled_startup_never_publish_ready() {
+        let cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 8, 2, 1);
+        let coordinator = LockstepSwapCoordinator::new(cfg, vec![vec![0, 1]]).unwrap();
+        let stop = AtomicBool::new(false);
+        {
+            let _worker = WorkerGuard::new(&stop, Some(&coordinator));
+        }
+        let ready = AtomicBool::new(false);
+        let worker = WorkerGuard::new(&stop, Some(&coordinator));
+        assert_eq!(worker.publish_cuda_ready(true, Some(&ready)).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!ready.load(Ordering::Acquire));
+        assert_eq!(coordinator.propose_and_wait_step(1, 0, &[], true).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn test_tp1_or_disabled_swaps_allow_optional_driver_failure() {
+        let stop = AtomicBool::new(false);
+        let ready = AtomicBool::new(false);
+        {
+            let worker = WorkerGuard::new(&stop, None);
+            worker.publish_cuda_ready(false, Some(&ready)).unwrap();
+        }
+        assert!(ready.load(Ordering::Acquire));
+        assert!(!stop.load(Ordering::Acquire));
     }
 
     #[test]
@@ -873,6 +1221,35 @@ mod tests {
     }
 
     #[test]
+    fn test_active_cancel_releases_done_barrier_after_agreement() {
+        let cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 8, 2, 1);
+        let coordinator = Arc::new(LockstepSwapCoordinator::new(cfg, vec![vec![0, 1]]).unwrap());
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| coordinator.propose_and_wait_step(0, 0, &[], false).unwrap());
+            coordinator.propose_and_wait_step(1, 0, &[], false).unwrap();
+            peer.join().unwrap();
+        });
+        let peer = Arc::clone(&coordinator);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || {
+            tx.send(peer.barrier_step_done(0, 0)).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !coordinator.mu.lock().unwrap().done.arrived[0] {
+            if Instant::now() >= deadline {
+                coordinator.cancel();
+                panic!("peer never entered done barrier");
+            }
+            thread::yield_now();
+        }
+        coordinator.cancel();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        waiter.join().unwrap();
+        assert_eq!(coordinator.barrier_step_done(1, 0).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(coordinator.propose_and_wait_step(0, 1, &[], true).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
     fn test_cancel_unblocks_waiter_under_100ms() {
         let cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 16, 4, 1);
         let coord = Arc::new(LockstepSwapCoordinator::new(cfg, vec![vec![0, 1, 2, 3]]).unwrap());
@@ -894,5 +1271,135 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert!(t_cancel.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn test_lockstep_burst_hysteresis_enter_wide_batch_pause_and_safety_valve() {
+        const LAYERS: usize = 4;
+        const EXPERTS: usize = 64;
+        const HOT: usize = 16;
+        let initial: Vec<Vec<u16>> = (0..LAYERS).map(|_| (0..HOT as u16).collect()).collect();
+        let mut cfg = LockstepSwapConfig::with_uniform_hot_slots(2, LAYERS, EXPERTS, HOT, 4);
+        cfg.max_per_layer = 2;
+        cfg.burst_max_swaps = 12;
+        cfg.burst_per_layer = 4;
+        cfg.burst_hit_drop = 0.055;
+        cfg.burst_max_steps = 12;
+        cfg.burst_cooldown_steps = 6;
+        cfg.swap_cooldown = 0;
+        let coord = Arc::new(LockstepSwapCoordinator::new(cfg, initial.clone()).unwrap());
+
+        let run_step = |step: u64,
+                        maps: &mut [Vec<Vec<u16>>; 2],
+                        tokens: usize,
+                        hot_hits: u64,
+                        miss_pool: &[u16],
+                        caps: &[usize; LAYERS]| {
+            let mut res = Vec::with_capacity(2);
+            thread::scope(|scope| {
+                let mut h = Vec::new();
+                for (rank, map) in maps.iter().enumerate() {
+                    let c = Arc::clone(&coord);
+                    let obs: Vec<LayerObservation> = (0..LAYERS)
+                        .map(|l| {
+                            let hot_hit_eids = map[l][..8].to_vec();
+                            let miss_eids: Vec<u16> = miss_pool
+                                .iter()
+                                .copied()
+                                .filter(|e| !map[l].contains(e))
+                                .flat_map(|e| std::iter::repeat_n(e, 4))
+                                .collect();
+                            LayerObservation {
+                                layer: l,
+                                hot_hit_eids,
+                                miss_eids,
+                                cpu_us: 280.0,
+                                ram_resident_mask: None,
+                            }
+                        })
+                        .collect();
+                    h.push(scope.spawn(move || {
+                        c.propose_and_wait_step_with_metrics(
+                            rank,
+                            step,
+                            &obs,
+                            true,
+                            caps,
+                            tokens,
+                            hot_hits,
+                        )
+                        .unwrap()
+                    }));
+                }
+                for th in h {
+                    res.push(th.join().unwrap());
+                }
+            });
+            assert_eq!(res[0], res[1], "ranks diverged at step {step}");
+            for (rank, map) in maps.iter_mut().enumerate() {
+                apply_plan_local(map, &res[rank]);
+            }
+            res[0].clone()
+        };
+
+        let mut maps = [initial.clone(), initial];
+        let mut step = 0u64;
+        let mut max_burst_cmds = 0usize;
+        // 1. Low hit rate triggers burst and scales per-step commands above max_swaps_per_step (4) up to 12.
+        for s in 0..6u64 {
+            let cold_batch = if s % 2 == 1 {
+                [20u16, 21, 22, 23]
+            } else {
+                [16u16, 17, 18, 19]
+            };
+            let plan = run_step(step, &mut maps, 1, 24, &cold_batch, &[4, 4, 4, 4]);
+            max_burst_cmds = max_burst_cmds.max(plan.commands.len());
+            step += 1;
+        }
+        assert!(max_burst_cmds > 4 && max_burst_cmds <= 12, "expected burst >4..=12, got {max_burst_cmds}");
+        assert_eq!(coord.burst_stats().1, 1);
+
+        // 2. Wide multi-session batch (tokens > burst_max_tokens=12) pauses burst back to <= 4 swaps/step.
+        let wide_plan = run_step(step, &mut maps, 16, 20, &[24, 25, 26, 27], &[4, 4, 4, 4]);
+        assert!(wide_plan.commands.len() <= 4, "wide batch must clamp swaps <= 4, got {}", wide_plan.commands.len());
+        step += 1;
+
+        // 3. High hit-rate recovery exits burst cleanly so burst step counter stops advancing.
+        for _ in 0..30 {
+            let _ = run_step(step, &mut maps, 1, 180, &[28], &[4, 4, 4, 4]);
+            step += 1;
+        }
+        let (bs_recovered, ep_recovered) = coord.burst_stats();
+        for _ in 0..3 {
+            let _ = run_step(step, &mut maps, 1, 180, &[28], &[4, 4, 4, 4]);
+            step += 1;
+        }
+        assert_eq!(coord.burst_stats(), (bs_recovered, ep_recovered), "burst should stay inactive after recovery");
+
+        // 4. Domain shift re-enters burst within ~3-5 steps and permanently flatter hit rate trips burst_max_steps safety valve.
+        for _ in 0..15 {
+            let _ = run_step(step, &mut maps, 1, 35, &[29, 30, 31, 32], &[4, 4, 4, 4]);
+            step += 1;
+            if coord.burst_stats().1 > ep_recovered {
+                break;
+            }
+        }
+        let ep_shifted = coord.burst_stats().1;
+        assert!(ep_shifted > ep_recovered, "expected new burst episode on domain shift");
+
+        for _ in 0..15 {
+            let _ = run_step(step, &mut maps, 1, 56, &[33, 34, 35], &[4, 4, 4, 4]);
+            step += 1;
+        }
+        let (bs_valved, ep_valved) = coord.burst_stats();
+        for _ in 0..3 {
+            let _ = run_step(step, &mut maps, 1, 56, &[33, 34, 35], &[4, 4, 4, 4]);
+            step += 1;
+        }
+        assert_eq!(
+            coord.burst_stats(),
+            (bs_valved, ep_valved),
+            "safety valve must stop burst after burst_max_steps"
+        );
     }
 }

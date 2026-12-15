@@ -30,6 +30,52 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+struct CpuThreadGuard {
+    stop: Arc<AtomicBool>,
+    lockstep_coord: Option<Arc<LockstepSwapCoordinator>>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+impl CpuThreadGuard {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(ref coord) = self.lockstep_coord {
+            coord.cancel();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+impl Drop for CpuThreadGuard {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn wait_for_cpu_startup(
+    stop: &AtomicBool,
+    stage: &str,
+    mut status: impl FnMut() -> (bool, bool),
+) -> std::io::Result<()> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, format!("CPU startup cancelled during {stage}")));
+        }
+        let (ready, failed) = status();
+        if failed {
+            return Err(std::io::Error::other(format!("CPU startup failed during {stage}")));
+        }
+        if ready {
+            // Readiness must never hide a peer's simultaneous failure/cancellation.
+            if stop.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, format!("CPU startup cancelled during {stage}")));
+            }
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn local_timestamp() -> String {
     unsafe {
         let mut t: libc::time_t = 0;
@@ -399,7 +445,20 @@ fn resolve_api_key(
     Ok(None)
 }
 
-fn build_lockstep_swap_config_with_driver_slabs(
+#[derive(Default)]
+struct LockstepBurstEnv<'a> {
+    burst_max: Option<&'a str>,
+    burst_per_layer: Option<&'a str>,
+    burst_drop: Option<&'a str>,
+    burst_max_steps: Option<&'a str>,
+    burst_cooldown: Option<&'a str>,
+    burst_decay: Option<&'a str>,
+    burst_ratio: Option<&'a str>,
+    burst_bias: Option<&'a str>,
+    burst_max_tokens: Option<&'a str>,
+}
+
+fn build_lockstep_swap_config_with_env(
     tp_world: usize,
     num_layers: usize,
     num_experts: usize,
@@ -408,14 +467,16 @@ fn build_lockstep_swap_config_with_driver_slabs(
     vram_exclusive: bool,
     vram_excl_per_layer: usize,
     driver_slabs: usize,
+    env: LockstepBurstEnv<'_>,
 ) -> LockstepSwapConfig {
-    let capped_swaps = if vram_exclusive {
+    let slab_cap = if vram_exclusive {
         // Under `--vram-exclusive`, Stage 1/2a share half of `driver_slabs` for D2H
         // and Stage 2b uses the other half; keep coordinator budget aligned so ranks never desync.
-        dyn_swaps.min(driver_slabs / 2)
+        driver_slabs / 2
     } else {
-        dyn_swaps.min(driver_slabs)
+        driver_slabs
     };
+    let capped_swaps = dyn_swaps.min(slab_cap);
     let mut ls_cfg = LockstepSwapConfig::with_uniform_hot_slots(
         tp_world,
         num_layers,
@@ -427,7 +488,106 @@ fn build_lockstep_swap_config_with_driver_slabs(
     if vram_exclusive {
         ls_cfg.max_per_layer = ls_cfg.max_per_layer.min(vram_excl_per_layer.clamp(1, 2));
     }
+
+    let parsed_burst_max = env
+        .burst_max
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    ls_cfg.burst_max_swaps = if vram_exclusive {
+        // Keep VRAM-exclusive models conservative unless explicitly opted in, and never exceed D2H slab capacity.
+        parsed_burst_max.map(|v| v.min(slab_cap)).unwrap_or(0)
+    } else {
+        parsed_burst_max
+            .unwrap_or(if capped_swaps > 0 { 12 } else { 0 })
+            .min(slab_cap)
+    };
+    ls_cfg.burst_per_layer = if vram_exclusive {
+        env.burst_per_layer
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(ls_cfg.max_per_layer)
+            .clamp(ls_cfg.max_per_layer, vram_excl_per_layer.clamp(1, 2).max(ls_cfg.max_per_layer))
+    } else {
+        env.burst_per_layer
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(4usize)
+            .clamp(ls_cfg.max_per_layer, 8)
+    };
+    ls_cfg.burst_hit_drop = env
+        .burst_drop
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(0.055f32)
+        .clamp(0.01, 0.25);
+    ls_cfg.burst_max_steps = env
+        .burst_max_steps
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(32u32)
+        .clamp(4, 256);
+    ls_cfg.burst_cooldown_steps = env
+        .burst_cooldown
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(24u32)
+        .clamp(0, 256);
+    ls_cfg.burst_ema_decay = env
+        .burst_decay
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(0.90f32)
+        .clamp(0.70, 0.99);
+    ls_cfg.burst_ratio = env
+        .burst_ratio
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(1.15f32)
+        .clamp(1.0, 2.5);
+    ls_cfg.burst_bias = env
+        .burst_bias
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(0.45f32)
+        .clamp(0.0, 4.0);
+    ls_cfg.burst_max_tokens = env
+        .burst_max_tokens
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(12usize);
     ls_cfg
+}
+
+fn build_lockstep_swap_config_with_driver_slabs(
+    tp_world: usize,
+    num_layers: usize,
+    num_experts: usize,
+    hot_slots_per_layer: Vec<usize>,
+    dyn_swaps: usize,
+    vram_exclusive: bool,
+    vram_excl_per_layer: usize,
+    driver_slabs: usize,
+) -> LockstepSwapConfig {
+    let burst_max = std::env::var("XFLARE_SWAP_BURST_MAX").ok();
+    let burst_per_layer = std::env::var("XFLARE_SWAP_BURST_PER_LAYER").ok();
+    let burst_drop = std::env::var("XFLARE_SWAP_BURST_DROP").ok();
+    let burst_max_steps = std::env::var("XFLARE_SWAP_BURST_MAX_STEPS").ok();
+    let burst_cooldown = std::env::var("XFLARE_SWAP_BURST_COOLDOWN").ok();
+    let burst_decay = std::env::var("XFLARE_SWAP_BURST_DECAY").ok();
+    let burst_ratio = std::env::var("XFLARE_SWAP_BURST_RATIO").ok();
+    let burst_bias = std::env::var("XFLARE_SWAP_BURST_BIAS").ok();
+    let burst_max_tokens = std::env::var("XFLARE_SWAP_BURST_MAX_TOKENS").ok();
+    build_lockstep_swap_config_with_env(
+        tp_world,
+        num_layers,
+        num_experts,
+        hot_slots_per_layer,
+        dyn_swaps,
+        vram_exclusive,
+        vram_excl_per_layer,
+        driver_slabs,
+        LockstepBurstEnv {
+            burst_max: burst_max.as_deref(),
+            burst_per_layer: burst_per_layer.as_deref(),
+            burst_drop: burst_drop.as_deref(),
+            burst_max_steps: burst_max_steps.as_deref(),
+            burst_cooldown: burst_cooldown.as_deref(),
+            burst_decay: burst_decay.as_deref(),
+            burst_ratio: burst_ratio.as_deref(),
+            burst_bias: burst_bias.as_deref(),
+            burst_max_tokens: burst_max_tokens.as_deref(),
+        },
+    )
 }
 
 fn build_lockstep_swap_config(
@@ -809,13 +969,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         vram_excl_per_layer,
                     );
                     let eff_swaps = ls_cfg.max_swaps_per_step;
+                    let eff_burst = ls_cfg.burst_max_swaps;
                     lockstep_coord = Some(Arc::new(LockstepSwapCoordinator::new(
                         ls_cfg,
                         initial_slot_maps,
                     )?));
                     eprintln!(
-                        "[xflare-serve] Initialized LockstepSwapCoordinator (tp_world={}, layers={}, experts={}, max_swaps={})",
-                        tp_world, tp_manifest.num_layers, tp_manifest.num_experts, eff_swaps
+                        "[xflare-serve] Initialized LockstepSwapCoordinator (tp_world={}, layers={}, experts={}, max_swaps={}, burst_max={})",
+                        tp_world, tp_manifest.num_layers, tp_manifest.num_experts, eff_swaps, eff_burst
                     );
                 }
             }
@@ -1004,6 +1165,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let cpu_guard = CpuThreadGuard {
+        stop: Arc::clone(&cpu_stop),
+        lockstep_coord: lockstep_coord.clone(),
+        handles: cpu_threads,
+    };
+
     let mut load_options = LoadOptions::default();
     apply_engram_load_options(&mut load_options, engram_storage, engram_cache_gib, engram_workers)?;
     if let Some(st) = engram_storage {
@@ -1028,41 +1195,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let progress = StartupProgress::stderr();
     let device_ordinals: Vec<i32> = devices.iter().map(|&d| d as i32).collect();
     let owner = unsafe { NativeModel::load(authorized, &device_ordinals, &load_options, &progress)? };
+    // Rebind after `owner` so CPU workers stop and join before CUDA mappings drop.
+    // The earlier guard also covers errors while applying options or loading the Core.
+    let mut cpu_guard = cpu_guard;
+
     if console_telemetry {
         eprintln!("[{}] Load weight begin (MTP draft + CUDA graphs ready)", local_timestamp());
         eprintln!("[{}] KV Cache is allocated (native paged KV)", local_timestamp());
         eprintln!("[{}] CUDA graph begin (static Ignition Core mapped)", local_timestamp());
     }
-    struct CpuThreadGuard {
-        stop: Arc<AtomicBool>,
-        lockstep_coord: Option<Arc<LockstepSwapCoordinator>>,
-        handles: Vec<thread::JoinHandle<()>>,
-    }
-    impl CpuThreadGuard {
-        fn stop_and_join(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            if let Some(ref coord) = self.lockstep_coord {
-                coord.cancel();
-            }
-            for h in self.handles.drain(..) {
-                let _ = h.join();
-            }
-        }
-    }
-    impl Drop for CpuThreadGuard {
-        fn drop(&mut self) {
-            self.stop_and_join();
-        }
-    }
-
-    // Declared after `owner`, so reverse drop order stops/joins all CPU
-    // responders before `owner` destroys CUDA contexts and unmaps mailboxes.
-    let mut cpu_guard = CpuThreadGuard {
-        stop: Arc::clone(&cpu_stop),
-        lockstep_coord: lockstep_coord.clone(),
-        handles: cpu_threads,
-    };
-
     let mut manifests = owner.manifests()?;
     if manifests.len() != tp_world {
         return Err(format!(
@@ -1133,12 +1274,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         // Wait for all per-rank XFW pool loaders to finish before exposing HTTP server
-        while rank_slots.iter().any(|s| !s.pool_ready.load(Ordering::Acquire)) {
-            if rank_slots.iter().any(|s| s.pool_failed.load(Ordering::Acquire)) {
-                return Err("XFW CPU pool load failed".into());
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        wait_for_cpu_startup(&cpu_stop, "XFW pool loading", || (
+            rank_slots.iter().all(|s| s.pool_ready.load(Ordering::Acquire)),
+            rank_slots.iter().any(|s| s.pool_failed.load(Ordering::Acquire)),
+        ))?;
         // Publish optional Phase 3 `xflare_stage_slab` & `xflare_mailbox` for every rank
         for (rank, m) in manifests.iter().enumerate() {
             let (mb_idx, _fb, stg_idx_opt) = rank_buf_info[rank];
@@ -1163,11 +1302,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rank_slots[rank].mb_addr.store(mb_desc.address, Ordering::Release);
         }
         // Wait for eager CUDA stream + DMA slab registration on every rank while GPUs are 100% idle!
-        while rank_slots.iter().any(|s| !s.cuda_ready.load(Ordering::Acquire))
-            && !cpu_stop.load(Ordering::Acquire)
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_cpu_startup(&cpu_stop, "CUDA registration", || (
+            rank_slots.iter().all(|s| s.cuda_ready.load(Ordering::Acquire)),
+            rank_slots.iter().any(|s| s.pool_failed.load(Ordering::Acquire)),
+        ))?;
         // Replace export-time GPU-stub durations (~3 ms without CPU MoE) on speculative/decode graphs
         // with physics-derived monotonic hybrid priors so Helios never starves c=2 lanes on uncalibrated
         // stub shapes; Helios automatically overwrites each shape with live hardware measurements once executed.
@@ -1469,7 +1607,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
     }
 
-    while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
+    while !STOP.load(Ordering::Relaxed) && !cpu_stop.load(Ordering::Acquire) && server.wait(Duration::from_millis(250)) {}
 
     eprintln!("[xflare-serve] Shutting down...");
     telemetry_stop.store(true, Ordering::SeqCst);
@@ -1581,6 +1719,44 @@ mod tests {
         );
         assert!(validate_core_mailbox_abi(&p_sz).unwrap_err().contains("XFlareMailbox struct size"));
         let _ = fs::remove_file(p_sz);
+    }
+
+    #[test]
+    fn test_cpu_startup_rejects_cancellation_even_when_ready() {
+        let stop = AtomicBool::new(true);
+        assert_eq!(wait_for_cpu_startup(&stop, "test", || (true, false)).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        let stop = AtomicBool::new(false);
+        assert_eq!(wait_for_cpu_startup(&stop, "test", || {
+            stop.store(true, Ordering::Release);
+            (true, false)
+        }).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn test_cpu_startup_waits_for_all_ranks_and_reports_failure() {
+        let stop = AtomicBool::new(false);
+        let mut polls = 0;
+        wait_for_cpu_startup(&stop, "test", || {
+            polls += 1;
+            (polls == 2, false)
+        }).unwrap();
+        assert_eq!(polls, 2);
+        assert!(wait_for_cpu_startup(&stop, "test", || (true, true)).is_err());
+    }
+
+    #[test]
+    fn test_cpu_thread_guard_cancels_and_joins_waiting_peer() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cfg = LockstepSwapConfig::with_uniform_hot_slots(2, 1, 8, 2, 1);
+        let coordinator = Arc::new(LockstepSwapCoordinator::new(cfg, vec![vec![0, 1]]).unwrap());
+        let peer = Arc::clone(&coordinator);
+        let worker = thread::spawn(move || {
+            assert_eq!(peer.propose_and_wait_step(0, 0, &[], true).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        });
+        drop(CpuThreadGuard {
+            stop: Arc::clone(&stop), lockstep_coord: Some(coordinator), handles: vec![worker],
+        });
+        assert!(stop.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1767,5 +1943,82 @@ mod tests {
             driver_slabs_non_excl,
         );
         assert_eq!(cfg_non_excl.max_swaps_per_step, 8);
+    }
+
+    #[test]
+    fn test_build_lockstep_swap_config_burst_caps_and_vram_exclusive_default() {
+        let cfg_excl_default = build_lockstep_swap_config_with_env(
+            2,
+            4,
+            16,
+            vec![8; 4],
+            4,
+            true,
+            1,
+            16,
+            LockstepBurstEnv::default(),
+        );
+        assert_eq!(cfg_excl_default.max_swaps_per_step, 4);
+        assert_eq!(cfg_excl_default.burst_max_swaps, 0);
+
+        let cfg_excl_optin = build_lockstep_swap_config_with_env(
+            2,
+            4,
+            16,
+            vec![8; 4],
+            4,
+            true,
+            2,
+            16,
+            LockstepBurstEnv {
+                burst_max: Some("12"),
+                ..LockstepBurstEnv::default()
+            },
+        );
+        assert_eq!(cfg_excl_optin.burst_max_swaps, 8);
+        assert_eq!(cfg_excl_optin.burst_per_layer, 2);
+
+        let cfg_non_excl_default = build_lockstep_swap_config_with_env(
+            2,
+            4,
+            16,
+            vec![8; 4],
+            4,
+            false,
+            1,
+            48,
+            LockstepBurstEnv::default(),
+        );
+        assert_eq!(cfg_non_excl_default.burst_max_swaps, 12);
+        assert_eq!(cfg_non_excl_default.burst_per_layer, 4);
+
+        let cfg_non_excl_slabs = build_lockstep_swap_config_with_env(
+            2,
+            4,
+            16,
+            vec![8; 4],
+            4,
+            false,
+            1,
+            8,
+            LockstepBurstEnv {
+                burst_max: Some("12"),
+                ..LockstepBurstEnv::default()
+            },
+        );
+        assert_eq!(cfg_non_excl_slabs.burst_max_swaps, 8);
+
+        let cfg_disabled = build_lockstep_swap_config_with_env(
+            2,
+            4,
+            16,
+            vec![8; 4],
+            0,
+            false,
+            1,
+            48,
+            LockstepBurstEnv::default(),
+        );
+        assert_eq!(cfg_disabled.burst_max_swaps, 0);
     }
 }

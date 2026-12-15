@@ -5280,7 +5280,10 @@ impl HostExpertEngine {
         lockstep_step: &mut u64,
         lockstep_obs: &mut [Option<lockstep_swap::LayerObservation>],
         lockstep_has_obs: &mut bool,
+        lockstep_step_tokens: &mut usize,
+        lockstep_step_hot_hits: &mut u64,
         ready_to_swap: bool,
+        free_ram_slots: &[usize],
         active_elastic_count: Option<&std::sync::atomic::AtomicU32>,
         stop: &AtomicBool,
         alloc_swap_ram_slot: FAlloc,
@@ -5293,21 +5296,39 @@ impl HostExpertEngine {
         let step_obs: Vec<lockstep_swap::LayerObservation> =
             lockstep_obs.iter_mut().filter_map(Option::take).collect();
         *lockstep_has_obs = false;
+        let step_tokens = std::mem::take(lockstep_step_tokens);
+        let step_hot_hits = std::mem::take(lockstep_step_hot_hits);
         let step = *lockstep_step;
-        match coord.propose_and_wait_step(rank, step, &step_obs, ready_to_swap) {
+        let capacities = swapper.lockstep_layer_capacities(free_ram_slots);
+        match coord.propose_and_wait_step_with_metrics(
+            rank,
+            step,
+            &step_obs,
+            ready_to_swap,
+            &capacities,
+            step_tokens,
+            step_hot_hits,
+        ) {
             Ok(plan) => {
                 if !plan.commands.is_empty() {
-                    swapper.enqueue_lockstep_stage1_cmds(
+                    if let Err(error) = swapper.enqueue_lockstep_stage1_cmds(
                         &plan.commands,
                         active_elastic_count,
                         alloc_swap_ram_slot,
                         free_swap_ram_slot,
-                    );
+                    ) {
+                        eprintln!("[xflare-lockstep] rank={rank} step={step} cannot enqueue agreed plan (commands={}): {error}", plan.commands.len());
+                        stop.store(true, Ordering::Release);
+                        coord.cancel();
+                        return false;
+                    }
                 }
                 if let Err(e) = coord.barrier_step_done(rank, step) {
                     if e.kind() != std::io::ErrorKind::Interrupted && !stop.load(Ordering::Relaxed) {
                         eprintln!("[xflare-lockstep] rank={rank} barrier_step_done err: {e}");
                     }
+                    stop.store(true, Ordering::Release);
+                    coord.cancel();
                     return false;
                 }
                 *lockstep_step = step + 1;
@@ -5317,6 +5338,8 @@ impl HostExpertEngine {
                 if e.kind() != std::io::ErrorKind::Interrupted && !stop.load(Ordering::Relaxed) {
                     eprintln!("[xflare-lockstep] rank={rank} propose_and_wait_step err: {e}");
                 }
+                stop.store(true, Ordering::Release);
+                coord.cancel();
                 false
             }
         }
@@ -5496,8 +5519,17 @@ impl HostExpertEngine {
         } else {
             None
         };
-        if let Some(ref flag) = cfg.cuda_ready {
-            flag.store(true, Ordering::Release);
+        // Drop this guard before the rank's CUDA drivers and pinned slabs.
+        // Cancellation must release peers before resource destruction can wait on them.
+        let worker_guard = lockstep_swap::WorkerGuard::new(
+            stop,
+            cfg.lockstep_swap.as_ref().map(|(_, coordinator)| coordinator.as_ref()),
+        );
+        if let Err(error) = worker_guard.publish_cuda_ready(
+            swapper.is_initialized(), cfg.cuda_ready.as_deref(),
+        ) {
+            eprintln!("[xflare-cpu] FATAL: {error}");
+            return;
         }
         // Pre-allocate scratch arrays ONCE outside hot loop (avoids stack memset on every decode layer!)
         let mut miss_local_eids = vec![0u16; mailbox::MAX_MAILBOX_ROUTES_V9];
@@ -5517,6 +5549,8 @@ impl HostExpertEngine {
                 Vec::new()
             };
         let mut lockstep_has_obs = false;
+        let mut lockstep_step_tokens: usize = 0;
+        let mut lockstep_step_hot_hits: u64 = 0;
 
         while !stop.load(Ordering::Relaxed) {
             let seq = mb.door.doorbell_seq.load(Ordering::Acquire);
@@ -6111,7 +6145,10 @@ impl HostExpertEngine {
                                         &mut lockstep_step,
                                         &mut lockstep_obs,
                                         &mut lockstep_has_obs,
+                                        &mut lockstep_step_tokens,
+                                        &mut lockstep_step_hot_hits,
                                         false,
+                                        &self.tier_plan.as_ref().map(|plan| plan.free_swap_slots.iter().map(Vec::len).collect::<Vec<_>>()).unwrap_or_default(),
                                         Some(&mb.elastic_ctrl.active_elastic_count),
                                         stop,
                                         |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
@@ -6134,7 +6171,9 @@ impl HostExpertEngine {
                                 &miss_local_eids[..miss_local_cnt],
                             );
                             if cfg.lockstep_swap.is_some() && layer_id < lockstep_obs.len() {
+                                lockstep_step_tokens = lockstep_step_tokens.max(num_tokens);
                                 let hot_hit_eids = if (door_flags & 1) != 0 {
+                                    lockstep_step_hot_hits += swapper.count_hot_hits(layer_id, &hot_hits_snap);
                                     swapper.collect_hot_hit_eids(layer_id, &hot_hits_snap)
                                 } else {
                                     Vec::new()
@@ -6204,7 +6243,10 @@ impl HostExpertEngine {
                                         &mut lockstep_step,
                                         &mut lockstep_obs,
                                         &mut lockstep_has_obs,
+                                        &mut lockstep_step_tokens,
+                                        &mut lockstep_step_hot_hits,
                                         ready_to_swap,
+                                        &self.tier_plan.as_ref().map(|plan| plan.free_swap_slots.iter().map(Vec::len).collect::<Vec<_>>()).unwrap_or_default(),
                                         Some(&mb.elastic_ctrl.active_elastic_count),
                                         stop,
                                         |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
@@ -6330,10 +6372,15 @@ impl HostExpertEngine {
                             } else {
                                 0.0
                             };
+                            let (burst_steps, burst_episodes) = cfg
+                                .lockstep_swap
+                                .as_ref()
+                                .map(|(_, c)| c.burst_stats())
+                                .unwrap_or((swapper.total_burst_steps, swapper.total_burst_episodes));
                             eprintln!(
                                 "[xflare-cpu] decode_calls={} avg_cpu={:.1}us max={:.1}us avg_routes={:.2} avg_uniq={:.2} prestash={}(aborts={},hits={}) dyn_swaps={}(hit={:.1}%,burst={}/{},aborts={})",
                                 decode_calls, avg_us, decode_max_us, avg_r, avg_u, prestash_calls, prestash_aborts, prestash_hits,
-                                swapper.total_swaps, hit_pct, swapper.total_burst_steps, swapper.total_burst_episodes, swapper.total_aborts
+                                swapper.total_swaps, hit_pct, burst_steps, burst_episodes, swapper.total_aborts
                             );
                         }
                     }
@@ -6362,7 +6409,10 @@ impl HostExpertEngine {
                         &mut lockstep_step,
                         &mut lockstep_obs,
                         &mut lockstep_has_obs,
+                        &mut lockstep_step_tokens,
+                        &mut lockstep_step_hot_hits,
                         false,
+                        &self.tier_plan.as_ref().map(|plan| plan.free_swap_slots.iter().map(Vec::len).collect::<Vec<_>>()).unwrap_or_default(),
                         Some(&mb.elastic_ctrl.active_elastic_count),
                         stop,
                         |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
@@ -6512,13 +6562,18 @@ impl HostExpertEngine {
             } else {
                 String::new()
             };
+            let (burst_steps, burst_episodes) = cfg
+                .lockstep_swap
+                .as_ref()
+                .map(|(_, c)| c.burst_stats())
+                .unwrap_or((swapper.total_burst_steps, swapper.total_burst_episodes));
             eprintln!(
                 "[xflare-cpu SUMMARY] total_calls={} decode_calls={} avg_tok={:.2} avg_routes={:.2} avg_uniq={:.2} | avg_cpu={:.1}us (p50={:.1} p95={:.1} p99={:.1} prep={:.1} pack={:.1} max={:.1}us) | gpu_inter_layer={:.1}us gpu_inter_step={:.1}us{}{} | est_step={:.2}ms | prestash={}(aborts={},hits={}) | dyn_swaps={}(gpu_hit={:.1}%{},burst={}/{},aborts={},evict={:.0}us,repack={:.0}us,dma={:.0}us,pub={:.0}us) | timeouts={}",
                 total_calls, decode_calls, avg_tok, avg_r, avg_u,
                 avg_us, p50, p95, p99, avg_zero_us, avg_pack_us, decode_max_us,
                 avg_gap_us, avg_step_gap_us, gpu_wait_str, smt_str, est_step_ms,
                 prestash_calls, prestash_aborts, prestash_hits,
-                swapper.total_swaps, hit_pct, elas_str, swapper.total_burst_steps, swapper.total_burst_episodes, swapper.total_aborts,
+                swapper.total_swaps, hit_pct, elas_str, burst_steps, burst_episodes, swapper.total_aborts,
                 swapper.evict_ns as f64 / (sw_n * 1000.0),
                 swapper.repack_ns as f64 / (sw_n * 1000.0),
                 swapper.dma_enq_ns as f64 / (sw_n * 1000.0),
