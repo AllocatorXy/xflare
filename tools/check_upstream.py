@@ -516,7 +516,7 @@ def main() -> int:
     ap.add_argument("--freeze", action="store_true", help="Write current upstream snapshot to --contract")
     ap.add_argument("--strict", action="store_true", help="Fail on any missing symbol, signature break, or unreviewed AST drift")
     ap.add_argument("--allow-ast-drift", action="store_true", help="Check signatures/attrs strictly while reporting AST drifts for upgrade review")
-    ap.add_argument("--cargo-check", action="store_true", help="Also run `cargo check` on crates/xflare-runtime")
+    ap.add_argument("--cargo-check", action="store_true", help="Also run `cargo check --locked` on crates/xflare-runtime")
     ap.add_argument("--report", default=None, help="Optional JSON report output path")
     args = ap.parse_args()
 
@@ -526,21 +526,14 @@ def main() -> int:
 
     if args.cargo_check:
         runtime_manifest = REPO_ROOT / "crates" / "xflare-runtime" / "Cargo.toml"
-        lock_path = REPO_ROOT / "crates" / "xflare-runtime" / "Cargo.lock"
-        cmd = ["cargo", "check", "--manifest-path", str(runtime_manifest)]
-        helios_local = env_root / "src" / "hyperflare-inference" / "helios"
-        lock_bytes = lock_path.read_bytes() if lock_path.is_file() else None
-        if (helios_local / "Cargo.toml").is_file():
-            patch_arg = (
-                'patch."https://github.com/NVIDIA/hyperflare-inference.git".flare-helios.path='
-                + json.dumps(str(helios_local.resolve()))
-            )
-            cmd.extend(["--config", patch_arg])
-        try:
-            rc_cargo = subprocess.run(cmd, capture_output=True, text=True)
-        finally:
-            if lock_bytes is not None and lock_path.is_file() and lock_path.read_bytes() != lock_bytes:
-                lock_path.write_bytes(lock_bytes)
+        # Use the checkout's pinned dependency graph. Patched source builds can
+        # select their inputs explicitly through Cargo configuration and a matching
+        # prepared Cargo.lock, without mutating the lock during a compatibility check.
+        rc_cargo = subprocess.run(
+            ["cargo", "check", "--locked", "--manifest-path", str(runtime_manifest)],
+            capture_output=True,
+            text=True,
+        )
         current["cargo_check_rc"] = rc_cargo.returncode
         if rc_cargo.returncode != 0:
             current["errors"].append(f"cargo check xflare-runtime failed:\n{rc_cargo.stderr[-1200:]}")
