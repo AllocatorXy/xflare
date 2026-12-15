@@ -226,7 +226,18 @@ struct CudaDriver {
 unsafe impl Send for CudaDriver {}
 
 impl CudaDriver {
+    #[allow(dead_code)]
     fn load(max_single_slab_bytes: usize, num_slabs: usize, explicit_ctx: usize, dev_ptr_hint: u64) -> Result<Self, String> {
+        Self::load_on_nodes(max_single_slab_bytes, num_slabs, explicit_ctx, dev_ptr_hint, None)
+    }
+
+    fn load_on_nodes(
+        max_single_slab_bytes: usize,
+        num_slabs: usize,
+        explicit_ctx: usize,
+        dev_ptr_hint: u64,
+        numa_nodes: Option<&[usize]>,
+    ) -> Result<Self, String> {
         unsafe {
             let lib = libc::dlopen(b"libcuda.so.1\0".as_ptr() as *const i8, libc::RTLD_LAZY);
             if lib.is_null() {
@@ -283,34 +294,12 @@ impl CudaDriver {
             // Bind decode hot-swap DMA slabs to Socket-0 Nodes 1..3 (mask 0x0E: 9 DDR5 channels local to
             // the GPU PCIe 5.0 Root Complex -> zero cross-socket xGMI hops, while keeping Node 0 free for
             // CUDA driver pinned pages!). Overrideable via `XFLARE_SWAP_NUMA_MASK`.
-            let n_nodes = std::fs::read_dir("/sys/devices/system/node")
-                .ok()
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .filter(|e| {
-                            e.file_name()
-                                .to_str()
-                                .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
-                        })
-                        .count()
-                })
-                .unwrap_or(1);
-            // Interleave pinned swap staging slabs across all 7 non-Node-4 nodes (`0xEF` on 8-NUMA)
-            // so all 8-NUMA AVX-512 repack workers saturate dual-socket DDR5 write bandwidth (~130 us
-            // vs ~210 us on 3-node `0x0E`, while async Copy Engine H2D stays ~10-12 us).
-            let default_nodemask: libc::c_ulong = if n_nodes >= 8 {
-                0xEF
-            } else if n_nodes >= 2 {
-                (((1u64 << n_nodes.min(63)) - 1) & !1u64) as libc::c_ulong
-            } else {
-                0x01
-            };
-            let nodemask: libc::c_ulong = std::env::var("XFLARE_SWAP_NUMA_MASK")
-                .ok()
-                .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-                .filter(|&m| m != 0)
-                .map(|m| m as libc::c_ulong)
-                .unwrap_or(default_nodemask);
+            let n_nodes = crate::numa::detect_numa_nodes_count();
+            let nodemask: libc::c_ulong = crate::numa::resolve_interleave_mask(
+                crate::numa::InterleavePurpose::HotSwapSlab,
+                n_nodes,
+                numa_nodes,
+            ) as libc::c_ulong;
             let _ = libc::syscall(
                 SYS_MBIND,
                 raw_host,
@@ -620,6 +609,7 @@ pub struct DynamicHotSwapper {
     burst_cooldown_rem: u32,
     total_steps_obs: u64,
     cuda_context: usize,
+    numa_nodes: Option<Vec<usize>>,
     max_single_slab_bytes: usize,
     driver: Option<CudaDriver>,
     driver_failed: bool,
@@ -669,6 +659,26 @@ impl DynamicHotSwapper {
         num_experts: usize,
         max_swaps_per_step: usize,
         cuda_context: usize,
+    ) -> Self {
+        Self::new_with_max_slab_on_nodes(
+            geom,
+            max_single_slab_bytes,
+            num_layers,
+            num_experts,
+            max_swaps_per_step,
+            cuda_context,
+            None,
+        )
+    }
+
+    pub fn new_with_max_slab_on_nodes(
+        geom: MoeGeometry,
+        max_single_slab_bytes: usize,
+        num_layers: usize,
+        num_experts: usize,
+        max_swaps_per_step: usize,
+        cuda_context: usize,
+        numa_nodes: Option<&[usize]>,
     ) -> Self {
         let max_per_layer = std::env::var("XFLARE_SWAP_PER_LAYER")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(3usize).clamp(1, 4);
@@ -776,6 +786,7 @@ impl DynamicHotSwapper {
             burst_cooldown_rem: 0,
             total_steps_obs: 0,
             cuda_context,
+            numa_nodes: numa_nodes.map(|s| s.to_vec()),
             max_single_slab_bytes,
             driver: None,
             driver_failed: false,
@@ -1000,7 +1011,13 @@ impl DynamicHotSwapper {
             return;
         }
         let want_slabs = self.desired_driver_slabs();
-        match CudaDriver::load(self.max_single_slab_bytes, want_slabs, self.cuda_context, 0) {
+        match CudaDriver::load_on_nodes(
+            self.max_single_slab_bytes,
+            want_slabs,
+            self.cuda_context,
+            0,
+            self.numa_nodes.as_deref(),
+        ) {
             Ok(drv) => {
                 eprintln!(
                     "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (ctx={}, max_swaps={}/step, burst={}/step, slab={:.1} MiB)",
@@ -1119,7 +1136,13 @@ impl DynamicHotSwapper {
                 layer_desc.hot_slot_map_ptr
             };
             let want_slabs = self.desired_driver_slabs();
-            match CudaDriver::load(self.max_single_slab_bytes, want_slabs, self.cuda_context, hint_ptr) {
+            match CudaDriver::load_on_nodes(
+                self.max_single_slab_bytes,
+                want_slabs,
+                self.cuda_context,
+                hint_ptr,
+                self.numa_nodes.as_deref(),
+            ) {
                 Ok(drv) => {
                     eprintln!(
                         "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (ctx={}, max_swaps={}/step, burst={}/step, slab={:.1} MiB)",
@@ -2043,6 +2066,16 @@ impl StageDmaEngine {
         explicit_ctx: usize,
         dev_ptr_hint: u64,
     ) -> Result<Self, String> {
+        Self::init_with_max_slab_on_nodes(geom, max_tile_slab_bytes, explicit_ctx, dev_ptr_hint, None)
+    }
+
+    pub fn init_with_max_slab_on_nodes(
+        geom: MoeGeometry,
+        max_tile_slab_bytes: usize,
+        explicit_ctx: usize,
+        dev_ptr_hint: u64,
+        numa_nodes: Option<&[usize]>,
+    ) -> Result<Self, String> {
         let slab_stride = (max_tile_slab_bytes + 4095) & !4095;
         // Keep 12 slabs for <= 640 MiB/slab (DS4.1 573.75 MiB), and allocate ~5.25 GiB interleaved across 7 NUMA
         // nodes (`0xEF`, <= 0.75 GiB/node!) for mixed-format pools (5 slabs of 1.00 GiB MXFP8 = 9 slabs of 596 MiB NVFP4;
@@ -2128,29 +2161,12 @@ impl StageDmaEngine {
             // Interleave across Socket-0 Nodes 1..3 (mask 0x0E, 9 DDR5 channels = ~174 GB/s local to GPU
             // PCIe 5.0 Root Complex -> 57.5 GB/s uncontended DMA, zero cross-socket xGMI hops, while keeping
             // Node 0 completely free for CUDA driver pinned pages!).
-            let n_nodes = std::fs::read_dir("/sys/devices/system/node")
-                .ok()
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .filter(|e| {
-                            e.file_name()
-                                .to_str()
-                                .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
-                        })
-                        .count()
-                })
-                .unwrap_or(1);
-            // On 8-NUMA hosts with > 2.0 GiB stage caches, interleave across 7 nodes `{0,1,2,3,5,6,7}` (`0xEF`,
-            // ~0.36–0.75 GiB/node), preserving full 57.5 GB/s DMA while leaving Node 4 completely untouched.
-            let nodemask: libc::c_ulong = if n_nodes >= 8 && raw_len > (2usize << 30) {
-                0xEF
-            } else if n_nodes >= 4 {
-                0x0E
-            } else if n_nodes >= 2 {
-                (((1u64 << n_nodes.min(63)) - 1) & !1u64) as libc::c_ulong
-            } else {
-                0x01
-            };
+            let n_nodes = crate::numa::detect_numa_nodes_count();
+            let nodemask: libc::c_ulong = crate::numa::resolve_interleave_mask(
+                crate::numa::InterleavePurpose::StageDmaSlab { raw_len },
+                n_nodes,
+                numa_nodes,
+            ) as libc::c_ulong;
             let _ = libc::syscall(
                 SYS_MBIND,
                 raw,
@@ -2175,8 +2191,9 @@ impl StageDmaEngine {
                 return Err(format!("cuMemHostRegister({raw_len}) failed: rc={rc}"));
             }
             eprintln!(
-                "[xflare-stage-dma] Activated v2 Zero-Contention Layer-Ahead DMA Engine (ctx={}, Socket-0 0x0F, {} slabs = {:.1} MiB pinned, 57.5 GB/s)",
+                "[xflare-stage-dma] Activated v2 Zero-Contention Layer-Ahead DMA Engine (ctx={}, nodemask=0x{:x}, {} slabs = {:.1} MiB pinned)",
                 if native_ctx { "helios-native" } else { "primary-fallback" },
+                nodemask,
                 num_slabs,
                 raw_len as f64 / (1024.0 * 1024.0)
             );
@@ -3369,7 +3386,16 @@ unsafe impl Send for CpuShareEngine {}
 
 impl CpuShareEngine {
     pub fn init(geom: MoeGeometry, explicit_ctx: usize, dev_ptr_hint: u64) -> Result<Self, String> {
-        Self::init_with_max_tokens(geom, CPUSHARE_MAX_TOKENS, explicit_ctx, dev_ptr_hint)
+        Self::init_with_max_tokens_on_nodes(geom, CPUSHARE_MAX_TOKENS, explicit_ctx, dev_ptr_hint, None)
+    }
+
+    pub fn init_on_nodes(
+        geom: MoeGeometry,
+        explicit_ctx: usize,
+        dev_ptr_hint: u64,
+        numa_nodes: Option<&[usize]>,
+    ) -> Result<Self, String> {
+        Self::init_with_max_tokens_on_nodes(geom, CPUSHARE_MAX_TOKENS, explicit_ctx, dev_ptr_hint, numa_nodes)
     }
 
     pub fn init_with_max_tokens(
@@ -3377,6 +3403,16 @@ impl CpuShareEngine {
         max_tokens_hint: usize,
         explicit_ctx: usize,
         dev_ptr_hint: u64,
+    ) -> Result<Self, String> {
+        Self::init_with_max_tokens_on_nodes(geom, max_tokens_hint, explicit_ctx, dev_ptr_hint, None)
+    }
+
+    pub fn init_with_max_tokens_on_nodes(
+        geom: MoeGeometry,
+        max_tokens_hint: usize,
+        explicit_ctx: usize,
+        dev_ptr_hint: u64,
+        numa_nodes: Option<&[usize]>,
     ) -> Result<Self, String> {
         let hidden = geom.hidden;
         let max_tokens = std::env::var("XFLARE_CPUSHARE_MAX_TOKENS")
@@ -3449,12 +3485,12 @@ impl CpuShareEngine {
                 let _ = cu_stream_destroy(h2d_stream);
                 return Err(format!("mmap({raw_len}) failed"));
             }
-            let nodemask: libc::c_ulong = std::env::var("XFLARE_CPUSHARE_NUMA_MASK")
-                .ok()
-                .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-                .filter(|&m| m != 0)
-                .map(|m| m as libc::c_ulong)
-                .unwrap_or(0xFE);
+            let n_nodes = crate::numa::detect_numa_nodes_count();
+            let nodemask: libc::c_ulong = crate::numa::resolve_interleave_mask(
+                crate::numa::InterleavePurpose::CpuShareSlab,
+                n_nodes,
+                numa_nodes,
+            ) as libc::c_ulong;
             let _ = libc::syscall(
                 SYS_MBIND,
                 raw,
@@ -3480,8 +3516,9 @@ impl CpuShareEngine {
             }
             let base = raw as *mut u8;
             eprintln!(
-                "[xflare-cpushare] Activated v2.3 Zero-VRAM Cooperative Prefill CPU-Share (ctx={}, MPOL_INTERLEAVE 0xFF, {:.1} MiB pinned, micro_slice={} tok)",
+                "[xflare-cpushare] Activated v2.3 Zero-VRAM Cooperative Prefill CPU-Share (ctx={}, MPOL_INTERLEAVE 0x{:x}, {:.1} MiB pinned, micro_slice={} tok)",
                 if native_ctx { "helios-native" } else { "primary-fallback" },
+                nodemask,
                 raw_len as f64 / (1024.0 * 1024.0),
                 CPUSHARE_MICRO_TOKENS,
             );
