@@ -245,6 +245,16 @@ fn gpu_numa_node_hint(dev_id: usize, topo: &xflare_cpu::NumaTopology) -> Option<
     Some(topo.phys_node_ids[dev_id % topo.num_nodes])
 }
 
+fn validate_cli_compatibility(vram_exclusive: bool, devices: &[usize]) -> Result<(), String> {
+    if vram_exclusive && devices.len() > 1 {
+        return Err(
+            "--vram-exclusive is not supported with multi-GPU --devices (TP>1 uses online-sliced full-width RAM pools)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mut core_path: Option<PathBuf> = None;
@@ -345,6 +355,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         i += 1;
     }
 
+    validate_cli_compatibility(vram_exclusive, &devices)?;
     let core_path = core_path.ok_or("Missing required --core <PATH>")?;
     let t_boot = Instant::now();
     let publishers = load_publishers(&publisher_keys)?;
@@ -1228,5 +1239,12 @@ mod tests {
         );
         assert!(validate_core_mailbox_abi(&p_sz).unwrap_err().contains("XFlareMailbox struct size"));
         let _ = fs::remove_file(p_sz);
+    }
+
+    #[test]
+    fn test_validate_cli_compatibility_rejects_tp_vram_exclusive() {
+        assert!(validate_cli_compatibility(true, &[0, 1]).is_err());
+        assert!(validate_cli_compatibility(true, &[0]).is_ok());
+        assert!(validate_cli_compatibility(false, &[0, 1]).is_ok());
     }
 }
