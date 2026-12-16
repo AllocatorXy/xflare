@@ -28,6 +28,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const CUDA_SUCCESS: i32 = 0;
+const CUDA_ERROR_NOT_READY: i32 = 600;
+const PINNED_READ_SCRATCH_ELEMS: usize = 4096;
+const PINNED_READ_SCRATCH_BYTES: usize = PINNED_READ_SCRATCH_ELEMS * std::mem::size_of::<i32>();
 const CU_STREAM_NON_BLOCKING: u32 = 1;
 const CU_EVENT_DISABLE_TIMING: u32 = 2;
 const CU_MEMHOSTREGISTER_PORTABLE: u32 = 1;
@@ -35,6 +38,11 @@ const CU_POINTER_ATTRIBUTE_CONTEXT: u32 = 1;
 const MPOL_INTERLEAVE: i32 = 3;
 const SYS_MBIND: libc::c_long = 237;
 pub const MAX_SWAPS_PER_STEP: usize = 48;
+
+#[inline(always)]
+fn stage3_should_clear_spare_tile_map(sp_t: u16, ct: u16) -> bool {
+    sp_t != ct
+}
 const MAX_STAGE_CACHE_SLABS: usize = 12; // up to 12 slabs (dynamically capped to <= 4 GiB when slab_bytes > 640 MiB!)
 
 /// Descriptor for a peer TP rank (`rank_id >= 1`) driven in lockstep by `DynamicHotSwapper`
@@ -233,6 +241,7 @@ struct CudaDriver {
     /// Pinned int32 scratch: `[0..16)` holds `-1` and `[16..16+128)` holds `0..127` immutable constants!
     /// Using immutable pinned constants guarantees zero host-overwrite races across async `cuMemcpyHtoDAsync`!
     const_scalars: *mut i32,
+    read_scratch: *mut i32,
 }
 
 unsafe impl Send for CudaDriver {}
@@ -287,7 +296,7 @@ impl CudaDriver {
             }
             let num_slabs = num_slabs.clamp(2, MAX_SWAPS_PER_STEP);
             let slot_stride = (max_single_slab_bytes + 4095) & !4095;
-            let raw_len = (slot_stride * num_slabs + 4096 + (2 * 1024 * 1024 - 1))
+            let raw_len = (slot_stride * num_slabs + 4096 + PINNED_READ_SCRATCH_BYTES + (2 * 1024 * 1024 - 1))
                 & !(2 * 1024 * 1024 - 1);
             // Round 3: Interleave hot-swap staging slabs across ALL 4 Socket-0 NUMA nodes (0x0F, 12 DDR5 channels)
             // instead of single-node `cuMemHostAlloc` -> upgrades decode hot-swap DMA from 34.9 -> 57.5 GB/s!
@@ -336,6 +345,7 @@ impl CudaDriver {
             }
             let host_buf = raw_host as *mut u8;
             let const_scalars = host_buf.add(slot_stride * num_slabs) as *mut i32;
+            let read_scratch = host_buf.add(slot_stride * num_slabs + 4096) as *mut i32;
             // Populate immutable pinned constants: [0] = -1, [1 + v] = v for v in 0..512
             *const_scalars = -1;
             for v in 0..MAX_CONST_SCALARS {
@@ -358,6 +368,7 @@ impl CudaDriver {
                 slot_stride,
                 num_slabs,
                 const_scalars,
+                read_scratch,
             })
         }
     }
@@ -368,21 +379,49 @@ impl CudaDriver {
     }
 
     fn read_hot_slot_map(&self, dev_ptr: u64, dst: &mut [i32]) -> bool {
-        unsafe {
-            let rc = (self.cu_memcpy_dtoh_async)(
-                dst.as_mut_ptr() as *mut c_void,
-                dev_ptr,
-                dst.len() * std::mem::size_of::<i32>(),
-                self.stream,
-            );
-            if rc != CUDA_SUCCESS {
-                return false;
-            }
-            while (self.cu_stream_query)(self.stream) != CUDA_SUCCESS {
-                std::hint::spin_loop();
-            }
-            true
+        if dst.is_empty() {
+            return true;
         }
+        let elem_size = std::mem::size_of::<i32>();
+        let mut offset = 0usize;
+        while offset < dst.len() {
+            let chunk = (dst.len() - offset).min(PINNED_READ_SCRATCH_ELEMS);
+            let src_ptr = dev_ptr + (offset * elem_size) as u64;
+            unsafe {
+                let rc = (self.cu_memcpy_dtoh_async)(
+                    self.read_scratch as *mut c_void,
+                    src_ptr,
+                    chunk * elem_size,
+                    self.stream,
+                );
+                if rc != CUDA_SUCCESS {
+                    return false;
+                }
+                let t_q = std::time::Instant::now();
+                let mut done = false;
+                while t_q.elapsed() < std::time::Duration::from_millis(50) {
+                    let q = (self.cu_stream_query)(self.stream);
+                    if q == CUDA_SUCCESS {
+                        done = true;
+                        break;
+                    }
+                    if q != CUDA_ERROR_NOT_READY {
+                        return false;
+                    }
+                    std::hint::spin_loop();
+                }
+                if !done {
+                    return false;
+                }
+                std::ptr::copy_nonoverlapping(
+                    self.read_scratch,
+                    dst.as_mut_ptr().add(offset),
+                    chunk,
+                );
+            }
+            offset += chunk;
+        }
+        true
     }
 
     /// Fire-and-forget 4-byte async write of immutable constant (`-1` or `0..511`) onto `self.stream` (ZERO sync!).
@@ -853,8 +892,28 @@ impl DynamicHotSwapper {
         }
     }
 
+    #[inline(always)]
+    fn effective_elastic_desc(&self, elastic_desc: Option<HotLayerPlanes>) -> Option<HotLayerPlanes> {
+        if self.tp_world > 1 || !self.peers.is_empty() {
+            None
+        } else {
+            elastic_desc
+        }
+    }
+
+    #[inline(always)]
+    fn swaps_blocked_by_tp_vram_exclusive(&self) -> bool {
+        (self.tp_world > 1 || !self.peers.is_empty()) && self.vram_exclusive
+    }
+
     pub fn set_vram_exclusive(&mut self, enabled: bool) {
         self.vram_exclusive = enabled;
+        if self.swaps_blocked_by_tp_vram_exclusive() {
+            eprintln!(
+                "[xflare-swap] WARNING: vram_exclusive is unsupported with tp_world={} (>1); disabling inter-step hot-slot swaps fail-closed",
+                self.tp_world
+            );
+        }
         if enabled {
             // Slabs 0..d2h_base are H2D promotion slabs; slabs d2h_base..num_slabs are D2H eviction slabs!
             self.max_swaps_per_step = self.max_swaps_per_step.min(MAX_SWAPS_PER_STEP / 2);
@@ -1093,6 +1152,12 @@ impl DynamicHotSwapper {
                 layers: vec![None; self.num_layers],
             })
             .collect();
+        if self.swaps_blocked_by_tp_vram_exclusive() {
+            eprintln!(
+                "[xflare-swap] WARNING: vram_exclusive is unsupported with tp_world={} (>1); disabling inter-step hot-slot swaps fail-closed",
+                self.tp_world
+            );
+        }
     }
 
     #[inline]
@@ -1272,6 +1337,7 @@ impl DynamicHotSwapper {
         if !self.is_enabled() || layer >= self.num_layers || layer >= MAX_HOT_LAYERS {
             return;
         }
+        let elastic_desc = self.effective_elastic_desc(elastic_desc);
         if self.driver.is_none() {
             let hint_ptr = if layer_desc.w1_ptr != 0 {
                 layer_desc.w1_ptr
@@ -1756,6 +1822,9 @@ impl DynamicHotSwapper {
         if !self.is_enabled() || self.driver.is_none() {
             return;
         }
+        if self.swaps_blocked_by_tp_vram_exclusive() {
+            return;
+        }
         self.update_burst_state();
         if doorbell_seq.load(Ordering::Acquire) != last_seq {
             return;
@@ -1817,7 +1886,9 @@ impl DynamicHotSwapper {
                                 let _ = drv.enqueue_u32_write(td.tile_maps_ptr, (ct as usize) * e_tot + item.new_eid, -1);
                                 let _ = drv.enqueue_u32_write(td.tile_eids_ptr, (ct as usize) * ts + (cp as usize), item.old_eid as i32);
                                 let _ = drv.enqueue_u32_write(td.tile_maps_ptr, (ct as usize) * e_tot + item.old_eid, cp as i32);
-                                let _ = drv.enqueue_u32_write(td.tile_maps_ptr, (sp_t as usize) * e_tot + item.old_eid, -1);
+                                if stage3_should_clear_spare_tile_map(sp_t, ct) {
+                                    let _ = drv.enqueue_u32_write(td.tile_maps_ptr, (sp_t as usize) * e_tot + item.old_eid, -1);
+                                }
                                 let _ = drv.enqueue_u32_write(td.tile_eids_ptr, (sp_t as usize) * ts + (sp_p as usize), -1);
                                 if !self.peers.is_empty() {
                                     for peer in &self.peers {
@@ -1827,7 +1898,9 @@ impl DynamicHotSwapper {
                                             let _ = pdrv.enqueue_u32_write(ptd.tile_maps_ptr, (ct as usize) * e_tot + item.new_eid, -1);
                                             let _ = pdrv.enqueue_u32_write(ptd.tile_eids_ptr, (ct as usize) * pts + (cp as usize), item.old_eid as i32);
                                             let _ = pdrv.enqueue_u32_write(ptd.tile_maps_ptr, (ct as usize) * e_tot + item.old_eid, cp as i32);
-                                            let _ = pdrv.enqueue_u32_write(ptd.tile_maps_ptr, (sp_t as usize) * e_tot + item.old_eid, -1);
+                                            if stage3_should_clear_spare_tile_map(sp_t, ct) {
+                                                let _ = pdrv.enqueue_u32_write(ptd.tile_maps_ptr, (sp_t as usize) * e_tot + item.old_eid, -1);
+                                            }
                                             let _ = pdrv.enqueue_u32_write(ptd.tile_eids_ptr, (sp_t as usize) * pts + (sp_p as usize), -1);
                                         }
                                     }
@@ -2649,8 +2722,12 @@ impl StageDmaEngine {
                         let t_q = std::time::Instant::now();
                         let mut done = false;
                         while t_q.elapsed() < std::time::Duration::from_millis(50) {
-                            if (self.cu_stream_query)(self.stream) == CUDA_SUCCESS {
+                            let q = (self.cu_stream_query)(self.stream);
+                            if q == CUDA_SUCCESS {
                                 done = true;
+                                break;
+                            }
+                            if q != CUDA_ERROR_NOT_READY {
                                 break;
                             }
                             std::hint::spin_loop();
@@ -4582,5 +4659,52 @@ mod tests {
             "freshly missed step-T doorkeeper bit must stay armed for 0-step admission"
         );
         assert_eq!(sw.layers[0].lfu_age_steps, 0);
+    }
+
+    #[test]
+    fn test_stage3_spare_tile_map_clear_guard() {
+        assert!(!stage3_should_clear_spare_tile_map(3, 3));
+        assert!(stage3_should_clear_spare_tile_map(2, 3));
+        assert!(stage3_should_clear_spare_tile_map(0, 1));
+    }
+
+    #[test]
+    fn test_tp_world_vram_exclusive_and_elastic_fail_closed() {
+        let dummy_plane = HotLayerPlanes {
+            hot_slot_map_ptr: 0x1000,
+            w1_ptr: 0x2000,
+            s1_ptr: 0x3000,
+            g1_ptr: 0x4000,
+            w2_ptr: 0x5000,
+            s2_ptr: 0x6000,
+            g2_ptr: 0x7000,
+            hot_slots: 8,
+            num_experts: 64,
+            fmt: ExpertFormat::Mxfp4Block32,
+        };
+        let peer = TpPeerRankDesc {
+            rank_id: 1,
+            mailbox_addr: 0,
+            cuda_context: 0,
+            numa_node: Some(1),
+        };
+
+        let mut sw = test_swapper(4);
+        assert!(sw.effective_elastic_desc(Some(dummy_plane)).is_some());
+        assert!(!sw.swaps_blocked_by_tp_vram_exclusive());
+
+        sw.configure_tp_peers(2, &[peer.clone()]);
+        assert!(sw.effective_elastic_desc(Some(dummy_plane)).is_none());
+        assert!(!sw.swaps_blocked_by_tp_vram_exclusive());
+
+        sw.set_vram_exclusive(true);
+        assert!(sw.swaps_blocked_by_tp_vram_exclusive());
+
+        let mut sw_rev = test_swapper(4);
+        sw_rev.set_vram_exclusive(true);
+        assert!(!sw_rev.swaps_blocked_by_tp_vram_exclusive());
+        sw_rev.configure_tp_peers(2, &[peer]);
+        assert!(sw_rev.swaps_blocked_by_tp_vram_exclusive());
+        assert!(sw_rev.effective_elastic_desc(Some(dummy_plane)).is_none());
     }
 }

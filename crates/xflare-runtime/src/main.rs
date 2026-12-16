@@ -456,6 +456,12 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, Box<dyn std::error::Erro
     if api_key.is_some() && api_key_file.is_some() {
         return Err("Conflicting --api-key and --api-key-file; specify at most one".into());
     }
+    if vram_exclusive && devices.len() > 1 {
+        return Err(
+            "--vram-exclusive is not supported with multi-GPU --devices (TP>1 uses online-sliced full-width RAM pools)"
+                .into(),
+        );
+    }
     let core_path = core_path.ok_or("Missing required --core <PATH>")?;
     Ok(CliConfig {
         core_path,
@@ -1485,6 +1491,26 @@ mod tests {
             "xflare-serve", "--core", "/tmp/c", "--api-key-file",
         ].into_iter().map(String::from).collect();
         assert!(parse_cli_args(&bad_missing_val).is_err());
+    }
+
+    #[test]
+    fn test_parse_cli_args_rejects_vram_exclusive_with_multi_gpu() {
+        let bad: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/c", "--devices", "0,1", "--vram-exclusive",
+        ].into_iter().map(String::from).collect();
+        assert!(parse_cli_args(&bad).is_err());
+
+        let ok_tp1: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/c", "--devices", "0", "--vram-exclusive",
+        ].into_iter().map(String::from).collect();
+        assert!(parse_cli_args(&ok_tp1).unwrap().vram_exclusive);
+
+        let ok_tp2: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/c", "--devices", "0,1",
+        ].into_iter().map(String::from).collect();
+        let cli_tp2 = parse_cli_args(&ok_tp2).unwrap();
+        assert_eq!(cli_tp2.devices, vec![0usize, 1usize]);
+        assert!(!cli_tp2.vram_exclusive);
     }
 
     #[test]
