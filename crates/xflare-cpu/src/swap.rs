@@ -35,6 +35,21 @@ const CU_POINTER_ATTRIBUTE_CONTEXT: u32 = 1;
 const MPOL_INTERLEAVE: i32 = 3;
 const SYS_MBIND: libc::c_long = 237;
 pub const MAX_SWAPS_PER_STEP: usize = 48;
+
+#[inline]
+fn default_cpushare_nodemask(n_nodes: usize, phys_node_ids: &[usize]) -> libc::c_ulong {
+    if phys_node_ids.len() == 1 {
+        (1u64 << phys_node_ids[0].min(62)) as libc::c_ulong
+    } else if n_nodes >= 8 {
+        0xFE
+    } else if n_nodes == 2 {
+        0x03
+    } else if n_nodes > 2 {
+        (((1u64 << n_nodes.min(63)) - 1) & !1u64) as libc::c_ulong
+    } else {
+        0x01
+    }
+}
 const DEFAULT_STAGE_CACHE_SLABS: usize = 12; // default 12 slabs on standard hosts (<= 4 GiB when slab_bytes > 640 MiB)
 const MAX_STAGE_CACHE_SLABS: usize = 256; // opt-in full-model pinned stage cache via XFLARE_STAGE_SLABS=168 on high-RAM hosts
 
@@ -2459,12 +2474,15 @@ impl StageDmaEngine {
                 .unwrap_or(1);
             // On 8-NUMA hosts with > 2.0 GiB stage caches, interleave across 7 nodes `{0,1,2,3,5,6,7}` (`0xEF`,
             // ~0.36–0.75 GiB/node), preserving full 57.5 GB/s DMA while leaving Node 4 completely untouched.
+            let affinity_topo = crate::NumaTopology::detect();
             let nodemask: libc::c_ulong = if let Some(pnode) = preferred_numa {
                 if pnode < n_nodes.min(63) {
                     (1u64 << pnode) as libc::c_ulong
                 } else {
                     0x01
                 }
+            } else if affinity_topo.num_nodes == 1 {
+                (1u64 << affinity_topo.phys_node_ids[0].min(62)) as libc::c_ulong
             } else if n_nodes >= 8 && raw_len > (2usize << 30) {
                 0xEF
             } else if n_nodes >= 4 {
@@ -3959,12 +3977,26 @@ impl CpuShareEngine {
                 let _ = cu_stream_destroy(h2d_stream);
                 return Err(format!("mmap({raw_len}) failed"));
             }
+            let n_nodes = std::fs::read_dir("/sys/devices/system/node")
+                .ok()
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter(|e| {
+                            e.file_name()
+                                .to_str()
+                                .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
+                        })
+                        .count()
+                })
+                .unwrap_or(1);
+            let affinity_topo = crate::NumaTopology::detect();
+            let default_nodemask = default_cpushare_nodemask(n_nodes, &affinity_topo.phys_node_ids);
             let nodemask: libc::c_ulong = std::env::var("XFLARE_CPUSHARE_NUMA_MASK")
                 .ok()
                 .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
                 .filter(|&m| m != 0)
                 .map(|m| m as libc::c_ulong)
-                .unwrap_or(0xFE);
+                .unwrap_or(default_nodemask);
             let _ = libc::syscall(
                 SYS_MBIND,
                 raw,
@@ -4722,5 +4754,14 @@ mod tests {
         assert_eq!(96usize.clamp(4, 256), 96);
         assert_eq!(2usize.clamp(4, 256), 4);
         assert_eq!(512usize.clamp(4, 256), 256);
+    }
+
+    #[test]
+    fn test_default_cpushare_nodemask_across_topologies() {
+        assert_eq!(default_cpushare_nodemask(8, &[4]), 1u64 << 4);
+        assert_eq!(default_cpushare_nodemask(8, &[0, 1, 2, 3, 4, 5, 6, 7]), 0xFE);
+        assert_eq!(default_cpushare_nodemask(2, &[0, 1]), 0x03);
+        assert_eq!(default_cpushare_nodemask(4, &[0, 1, 2, 3]), 0x0E);
+        assert_eq!(default_cpushare_nodemask(1, &[0]), 0x01);
     }
 }

@@ -15,6 +15,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod cold_tier;
+pub mod gpu_numa;
 pub mod mailbox;
 pub mod stage;
 pub mod swap;
@@ -1118,7 +1119,7 @@ impl NodeWeightShard {
         let buf = NumaBuffer::alloc_on_node(node, total, use_hugetlb)?;
 
         unsafe {
-            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ ((node as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (node as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             let words = std::slice::from_raw_parts_mut(buf.ptr as *mut u64, total / 8);
             for w in words.iter_mut() {
                 rng ^= rng << 13;

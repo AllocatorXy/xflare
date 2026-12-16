@@ -232,6 +232,9 @@ fn gpu_numa_node_hint(dev_id: usize, topo: &xflare_cpu::NumaTopology) -> Option<
     if topo.num_nodes <= 1 {
         return Some(topo.phys_node_ids.first().copied().unwrap_or(0));
     }
+    if let Some(phys) = xflare_cpu::gpu_numa::detect_gpu_numa_node(dev_id, &topo.phys_node_ids) {
+        return Some(phys);
+    }
     if topo.num_nodes == 2 {
         // Dual-socket 8-GPU topology: GPUs 0..3 -> Socket 0 (Node 0), GPUs 4..7 -> Socket 1 (Node 1)
         return Some(if dev_id >= 4 { topo.phys_node_ids[1] } else { topo.phys_node_ids[0] });
