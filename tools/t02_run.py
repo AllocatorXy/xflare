@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
 import json, os, signal, subprocess, time, pathlib
 
-OUT = pathlib.Path('/data/fast/workspaces/xflare/bench/results/t02-numa-hugepage-20261205.json')
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_ENV_ROOT = pathlib.Path(os.environ.get('XFLARE_ENV_ROOT') or os.environ.get('XFLARE_ENV') or '/data/fast/nvme1/xflare-env')
+OUT = pathlib.Path(os.environ.get('XFLARE_BENCH_OUT', str(_REPO_ROOT / 'bench/results/t02-numa-hugepage-20261205.json')))
 OUT.parent.mkdir(parents=True, exist_ok=True)
-BIN = '/data/fast/nvme1/xflare-env/tmp/t02_numa_mem_bench'
+BIN = str(_ENV_ROOT / 'tmp/t02_numa_mem_bench')
 
 def numa_free_mib():
     res = {}
-    for n in range(8):
-        p = f'/sys/devices/system/node/node{n}/meminfo'
+    node_dirs = sorted(
+        pathlib.Path('/sys/devices/system/node').glob('node[0-9]*'),
+        key=lambda d: int(d.name[4:]) if d.name[4:].isdigit() else 999,
+    )
+    for d in node_dirs:
+        if not d.name[4:].isdigit():
+            continue
+        n = d.name[4:]
+        p = d / 'meminfo'
         free_kb = 0
         for line in open(p):
             if 'MemFree:' in line:
                 free_kb = int(line.split()[3])
-        res[str(n)] = round(free_kb / 1024.0, 1)
+        res[n] = round(free_kb / 1024.0, 1)
     return res
 
 def meminfo_snap():

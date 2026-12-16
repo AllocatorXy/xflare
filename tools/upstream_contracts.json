@@ -2677,7 +2677,9 @@
     "embedding_table_cache_bytes": true,
     "embedding_table_workers": true,
     "prefix_cache": true,
-    "mtp_draft_tokens": true
+    "mtp_draft_tokens": true,
+    "embedding_table_storage": true,
+    "RankPeers": true
   },
   "cargo_check_rc": 0
 }

@@ -16,6 +16,7 @@
 
 pub mod cold_tier;
 pub mod mailbox;
+pub mod numa;
 pub mod stage;
 pub mod swap;
 pub mod xfw;
@@ -32,6 +33,23 @@ use std::time::{Duration, Instant};
 
 pub const MAX_NODES: usize = 16;
 pub const MAX_LANES_PER_NODE: usize = 128;
+
+/// Clamp requested base and elastic SMT lane counts against host node CPU capacity and `MAX_LANES_PER_NODE`.
+pub fn resolve_lane_plan(
+    min_node_cpus: usize,
+    requested_lanes: usize,
+    elastic_req: usize,
+) -> (usize, usize) {
+    let cap = min_node_cpus.max(1).min(MAX_LANES_PER_NODE);
+    let base = requested_lanes.clamp(1, cap);
+    let max_lanes = if elastic_req > base {
+        elastic_req.min(cap).max(base)
+    } else {
+        base
+    };
+    (base, max_lanes)
+}
+
 pub const MAX_TOKENS: usize = 256;
 pub const MAX_ROUTES: usize = 4096; // 256 tokens * 16 top_k max (ABI v9 `routes_ext`)
 
@@ -589,10 +607,11 @@ pub unsafe fn unpack_mxfp8_32_to_bf16(p: *const u8, scale: u8, dst: *mut u16) {
     }
 }
 
-/// NUMA topology detected from `/sys/devices/system/node`.
+/// NUMA topology detected from `/sys/devices/system/node` or constructed for tests/subsets.
 #[derive(Clone, Debug)]
 pub struct NumaTopology {
     pub num_nodes: usize,
+    pub node_ids: Vec<usize>,
     pub node_cpus: Vec<Vec<usize>>, // physical cores first, then SMT siblings
 }
 
@@ -667,8 +686,68 @@ impl NumaTopology {
             node_cpus.push(order_node_cpus_phys_ccd_strided(&raw_cpus));
         }
         assert!(!node_cpus.is_empty(), "No NUMA nodes detected");
-        Self { num_nodes: node_cpus.len(), node_cpus }
+        let node_ids = (0..node_cpus.len()).collect();
+        Self { num_nodes: node_cpus.len(), node_ids, node_cpus }
     }
+
+    /// Pure-data uniform topology constructor for unit tests.
+    pub fn synthetic_uniform(num_nodes: usize, cpus_per_node: usize) -> Self {
+        assert!(num_nodes > 0 && cpus_per_node > 0);
+        let node_ids = (0..num_nodes).collect();
+        let node_cpus = (0..num_nodes)
+            .map(|n| ((n * cpus_per_node)..((n + 1) * cpus_per_node)).collect())
+            .collect();
+        Self { num_nodes, node_ids, node_cpus }
+    }
+
+    /// Return a restricted topology containing only `target_nodes` in the requested order.
+    pub fn subset(&self, target_nodes: &[usize]) -> std::io::Result<Self> {
+        if target_nodes.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "NUMA node subset cannot be empty",
+            ));
+        }
+        let mut node_ids = Vec::with_capacity(target_nodes.len());
+        let mut node_cpus = Vec::with_capacity(target_nodes.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for &nid in target_nodes {
+            if !seen.insert(nid) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Duplicate NUMA node ID {nid} in subset"),
+                ));
+            }
+            let pos = self.node_ids.iter().position(|&id| id == nid).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Requested NUMA node {nid} not present on host (available={:?})", self.node_ids),
+                )
+            })?;
+            node_ids.push(nid);
+            node_cpus.push(self.node_cpus[pos].clone());
+        }
+        Ok(Self {
+            num_nodes: node_ids.len(),
+            node_ids,
+            node_cpus,
+        })
+    }
+}
+
+/// Compute allowed spill nodes when `phys_numa_node == 0` overflows `node0_reserve_bytes`,
+/// constrained strictly to `active_node_ids`.
+pub fn node0_spill_mask_for_topology(phys_numa_node: usize, active_node_ids: &[usize]) -> u64 {
+    if phys_numa_node != 0 || active_node_ids.len() < 2 {
+        return 0;
+    }
+    let mut mask = 0u64;
+    for &id in active_node_ids {
+        if id != 0 && id < 64 {
+            mask |= 1u64 << id;
+        }
+    }
+    mask
 }
 
 fn detect_phys_cores_on_node(cpus: &[usize]) -> usize {
@@ -744,13 +823,13 @@ fn read_numa_node_memtotal_bytes(node: usize) -> Option<usize> {
 
 impl NumaBuffer {
     pub fn alloc_on_node(node: usize, len: usize, use_hugetlb: bool) -> std::io::Result<Self> {
-        Self::alloc_inner(node, len, use_hugetlb, true, 1, 0)
+        Self::alloc_inner(node, len, use_hugetlb, true, 0, 0)
     }
 
     /// Allocate a `MPOL_BIND` + `MADV_HUGEPAGE` mapping without faulting pages yet so caller
     /// threads on the target NUMA node can fault + `O_DIRECT` DMA-fill sub-slices in parallel.
     pub fn alloc_on_node_unfaulted(node: usize, len: usize) -> std::io::Result<Self> {
-        Self::alloc_inner(node, len, false, false, 1, 0)
+        Self::alloc_inner(node, len, false, false, 0, 0)
     }
 
     /// Like `alloc_on_node_unfaulted`, but when `node == 0 && reserve_bytes > 0` and Node 0's
@@ -764,7 +843,22 @@ impl NumaBuffer {
         num_nodes: usize,
         reserve_bytes: usize,
     ) -> std::io::Result<Self> {
-        Self::alloc_inner(node, len, false, false, num_nodes, reserve_bytes)
+        let spill_mask = if node == 0 && num_nodes >= 2 {
+            ((1u64 << num_nodes.min(64)) - 1) & !1u64
+        } else {
+            0
+        };
+        Self::alloc_inner(node, len, false, false, spill_mask, reserve_bytes)
+    }
+
+    /// Like `alloc_on_node_unfaulted_with_reserve`, with an explicit bitmask of allowed overflow nodes.
+    pub fn alloc_on_node_unfaulted_with_reserve_mask(
+        node: usize,
+        len: usize,
+        spill_mask: u64,
+        reserve_bytes: usize,
+    ) -> std::io::Result<Self> {
+        Self::alloc_inner(node, len, false, false, spill_mask, reserve_bytes)
     }
 
     fn alloc_inner(
@@ -772,7 +866,7 @@ impl NumaBuffer {
         len: usize,
         use_hugetlb: bool,
         populate: bool,
-        num_nodes: usize,
+        spill_mask: u64,
         reserve_bytes: usize,
     ) -> std::io::Result<Self> {
         const TWO_MB: usize = 2 << 20;
@@ -796,14 +890,11 @@ impl NumaBuffer {
         };
 
         let mut split_local_len: Option<(usize, u64)> = None;
-        if !use_hugetlb && node == 0 && num_nodes >= 2 && reserve_bytes > 0 {
+        if !use_hugetlb && node == 0 && spill_mask != 0 && reserve_bytes > 0 {
             if let Some(node0_total) = read_numa_node_memtotal_bytes(0) {
                 let local_cap = node0_total.saturating_sub(reserve_bytes) & !(TWO_MB - 1);
                 if aligned_len > local_cap {
-                    let spill_mask: u64 = ((1u64 << num_nodes.min(64)) - 1) & !1u64;
-                    if spill_mask != 0 {
-                        split_local_len = Some((local_cap, spill_mask));
-                    }
+                    split_local_len = Some((local_cap, spill_mask));
                 }
             }
         }
@@ -832,7 +923,7 @@ impl NumaBuffer {
             // On 8-NUMA dual-socket (NPS=4), prefer same-socket sibling nodes {1,2,3} (`0x0E`)
             // to avoid cross-socket xGMI hops at the 8-NUMA barrier, overflowing to `0xF0` only
             // if Socket-0 sibling headroom (leaving >= 2.25 GiB free/node) is exceeded!
-            let s0_mask: u64 = if num_nodes == 8 { 0x0Eu64 } else { 0 };
+            let s0_mask: u64 = if spill_mask == 0xFE { 0x0Eu64 } else { 0 };
             let s0_spill = if s0_mask != 0 {
                 if let Some(node1_total) = read_numa_node_memtotal_bytes(1) {
                     let per_node_margin = (2usize << 30) + (256usize << 20); // 2.25 GiB/node headroom
@@ -865,7 +956,7 @@ impl NumaBuffer {
             }
             let rem_spill = spill_len - s0_spill;
             if rem_spill > 0 {
-                let rem_mask: u64 = if s0_spill > 0 { 0xF0u64 } else { spill_mask };
+                let rem_mask: u64 = if s0_spill > 0 { spill_mask & !s0_mask } else { spill_mask };
                 let rc2 = unsafe {
                     libc::syscall(
                         libc::SYS_mbind,
@@ -888,7 +979,7 @@ impl NumaBuffer {
                 local_cap as f64 / (1024.0 * 1024.0 * 1024.0),
                 s0_spill as f64 / (1024.0 * 1024.0 * 1024.0),
                 rem_spill as f64 / (1024.0 * 1024.0 * 1024.0),
-                if s0_spill > 0 { 0xF0u64 } else { spill_mask },
+                if s0_spill > 0 { spill_mask & !s0_mask } else { spill_mask },
                 reserve_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             );
         } else {
@@ -984,6 +1075,30 @@ impl NodeWeightShard {
         )
     }
 
+    pub fn alloc_synthetic_with_formats_on_node(
+        geom: MoeGeometry,
+        num_shards: usize,
+        shard_idx: usize,
+        phys_numa_node: usize,
+        layer_formats: &[ExpertFormat],
+        experts_per_layer: usize,
+        use_hugetlb: bool,
+    ) -> std::io::Result<Self> {
+        let inter_per_node = geom.inter / num_shards;
+        let hidden_per_node = geom.hidden / num_shards;
+        Self::alloc_synthetic_nonuniform(
+            geom,
+            phys_numa_node,
+            shard_idx * inter_per_node,
+            inter_per_node,
+            shard_idx * hidden_per_node,
+            hidden_per_node,
+            layer_formats,
+            experts_per_layer,
+            use_hugetlb,
+        )
+    }
+
     pub fn alloc_synthetic_with_formats(
         geom: MoeGeometry,
         num_nodes: usize,
@@ -992,15 +1107,11 @@ impl NodeWeightShard {
         experts_per_layer: usize,
         use_hugetlb: bool,
     ) -> std::io::Result<Self> {
-        let inter_per_node = geom.inter / num_nodes;
-        let hidden_per_node = geom.hidden / num_nodes;
-        Self::alloc_synthetic_nonuniform(
+        Self::alloc_synthetic_with_formats_on_node(
             geom,
+            num_nodes,
             node,
-            node * inter_per_node,
-            inter_per_node,
-            node * hidden_per_node,
-            hidden_per_node,
+            node,
             layer_formats,
             experts_per_layer,
             use_hugetlb,
@@ -1065,7 +1176,7 @@ impl NodeWeightShard {
         let buf = NumaBuffer::alloc_on_node(node, total, use_hugetlb)?;
 
         unsafe {
-            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ ((node as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (node as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             let words = std::slice::from_raw_parts_mut(buf.ptr as *mut u64, total / 8);
             for w in words.iter_mut() {
                 rng ^= rng << 13;
@@ -3603,6 +3714,8 @@ pub struct MailboxServeConfig {
     pub tp_peers: Vec<swap::TpPeerRankDesc>,
     /// Optional preferred local NUMA node for Rank 0 Stage-DMA host slabs (`None` = default).
     pub rank0_numa_node: Option<usize>,
+    /// Optional explicit NUMA node subset bound to this host engine (`--numa-nodes`).
+    pub numa_nodes: Option<Vec<usize>>,
 }
 
 impl Default for MailboxServeConfig {
@@ -3621,6 +3734,7 @@ impl Default for MailboxServeConfig {
             tp_world: 1,
             tp_peers: Vec::new(),
             rank0_numa_node: None,
+            numa_nodes: None,
         }
     }
 }
@@ -4039,13 +4153,29 @@ impl HostExpertEngine {
         use_nta_for_cold: bool,
         tier_cfg: &xfw::PoolTierConfig,
     ) -> std::io::Result<(xfw::XfwPoolManifest, Self)> {
-        let (manifest, geom, plan, shards) = xfw::load_pool_tiered(manifest_path, tier_cfg)?;
+        Self::from_xfw_pool_tiered_on_nodes(manifest_path, lanes_per_node, use_nta_for_cold, tier_cfg, None)
+    }
+
+    /// Load a tiered XFW pool constrained to an optional subset of physical Linux NUMA node IDs.
+    pub fn from_xfw_pool_tiered_on_nodes(
+        manifest_path: &std::path::Path,
+        lanes_per_node: usize,
+        use_nta_for_cold: bool,
+        tier_cfg: &xfw::PoolTierConfig,
+        target_nodes: Option<&[usize]>,
+    ) -> std::io::Result<(xfw::XfwPoolManifest, Self)> {
+        let host_topo = NumaTopology::detect();
+        let topo = match target_nodes {
+            Some(nodes) => host_topo.subset(nodes)?,
+            None => host_topo,
+        };
+        let (manifest, geom, plan, shards) = xfw::load_pool_tiered_with_topology(manifest_path, tier_cfg, &topo)?;
         let cold_eng = if tier_cfg.cold_tail_experts > 0 {
-            Some(cold_tier::ColdTierEngine::open(&manifest, &plan)?)
+            Some(cold_tier::ColdTierEngine::open_for_manifest(manifest_path, &manifest, &plan)?)
         } else {
             None
         };
-        let mut engine = Self::from_shards(geom, shards, lanes_per_node, use_nta_for_cold)?;
+        let mut engine = Self::from_shards_with_topology(geom, shards, lanes_per_node, use_nta_for_cold, &topo)?;
         engine.tier_plan = Some(plan);
         engine.cold_tier = cold_eng;
         Ok((manifest, engine))
@@ -4059,6 +4189,17 @@ impl HostExpertEngine {
         use_nta_for_cold: bool,
     ) -> std::io::Result<Self> {
         let topo = NumaTopology::detect();
+        Self::from_shards_with_topology(geom, shards, lanes_per_node, use_nta_for_cold, &topo)
+    }
+
+    /// Construct a `HostExpertEngine` with an explicit host or subset `NumaTopology`.
+    pub fn from_shards_with_topology(
+        geom: MoeGeometry,
+        shards: Vec<NodeWeightShard>,
+        lanes_per_node: usize,
+        use_nta_for_cold: bool,
+        topo: &NumaTopology,
+    ) -> std::io::Result<Self> {
         let num_nodes = shards.len();
         assert!(num_nodes >= 1 && num_nodes <= topo.num_nodes, "shards ({}) exceeds detected NUMA nodes ({})", num_nodes, topo.num_nodes);
         let mut sum_i = 0usize;
@@ -4079,17 +4220,18 @@ impl HostExpertEngine {
             alloc_zeroed(Layout::from_size_align(MAX_ROUTES * geom.inter * 2, 64).unwrap()) as *mut u16
         };
 
-        let phys_cores_per_node = detect_phys_cores_on_node(&topo.node_cpus[0]);
-        let min_node_cpus = topo.node_cpus.iter().map(|c| c.len()).min().unwrap_or(lanes_per_node);
+        let active_node_cpus = &topo.node_cpus[..num_nodes];
+        let phys_cores_per_node = detect_phys_cores_on_node(&active_node_cpus[0]);
+        let min_node_cpus = active_node_cpus.iter().map(|c| c.len()).min().unwrap_or(lanes_per_node);
         let elastic_req: usize = std::env::var("XFLARE_ELASTIC_SMT_LANES")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
-        let max_lanes_per_node = if elastic_req > lanes_per_node {
-            elastic_req.min(min_node_cpus).min(MAX_LANES_PER_NODE).max(lanes_per_node)
-        } else {
-            lanes_per_node
-        };
+        let (lanes_per_node, max_lanes_per_node) = resolve_lane_plan(
+            min_node_cpus,
+            lanes_per_node,
+            elastic_req,
+        );
         let smt_route_thresh: usize = std::env::var("XFLARE_SMT_ROUTE_THRESH")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -5492,13 +5634,14 @@ impl HostExpertEngine {
             )
             .slab_bytes;
         }
-        let mut swapper = swap::DynamicHotSwapper::new_with_max_slab(
+        let mut swapper = swap::DynamicHotSwapper::new_with_max_slab_on_nodes(
             self.exec.geom,
             max_single_slab_bytes,
             num_layers,
             num_experts,
             cfg.dyn_swaps_per_step,
             cfg.cuda_context,
+            cfg.numa_nodes.as_deref(),
         );
         if tp_world > 1 {
             swapper.configure_tp_peers(tp_world, &cfg.tp_peers);
@@ -5516,12 +5659,13 @@ impl HostExpertEngine {
         let mut r0_stage_cpus: Vec<usize> = Vec::new();
         if cfg.cuda_context != 0 {
             swapper.eager_init();
-            match swap::StageDmaEngine::init_with_max_slab_on_numa(
+            match swap::StageDmaEngine::init_with_max_slab_on_numa_and_nodes(
                 slice_geom,
                 max_tile_slab_bytes,
                 cfg.cuda_context,
                 0,
                 cfg.rank0_numa_node,
+                cfg.numa_nodes.as_deref(),
             ) {
                 Ok(eng) => stage_dma = Some(eng),
                 Err(e) => {
@@ -5770,7 +5914,13 @@ impl HostExpertEngine {
                 }
             }
             if std::env::var("XFLARE_EAGER_CPUSHARE").ok().is_some_and(|v| v != "0") {
-                match swap::CpuShareEngine::init_with_max_tokens(self.exec.geom, 65536, cfg.cuda_context, 0) {
+                match swap::CpuShareEngine::init_with_max_tokens_on_nodes(
+                    self.exec.geom,
+                    65536,
+                    cfg.cuda_context,
+                    0,
+                    cfg.numa_nodes.as_deref(),
+                ) {
                     Ok(eng) => cpushare = Some(eng),
                     Err(e) => {
                         eprintln!("[xflare-cpushare] WARNING: eager init failed ({e})");
@@ -5973,12 +6123,13 @@ impl HostExpertEngine {
                     }
                     if stage_dma.is_none() && !stage_dma_failed {
                         let hint_ptr = mb.stage_ring_v9.w1_ptr[0];
-                        match swap::StageDmaEngine::init_with_max_slab_on_numa(
+                        match swap::StageDmaEngine::init_with_max_slab_on_numa_and_nodes(
                             slice_geom,
                             max_tile_slab_bytes,
                             cfg.cuda_context,
                             hint_ptr,
                             cfg.rank0_numa_node,
+                            cfg.numa_nodes.as_deref(),
                         ) {
                             Ok(eng) => stage_dma = Some(eng),
                             Err(e) => {
@@ -6095,11 +6246,13 @@ impl HostExpertEngine {
                         } else {
                             mb.stage_bufs.w1_fp4_ptr[0]
                         };
-                        match swap::StageDmaEngine::init_with_max_slab(
-                            self.exec.geom,
+                        match swap::StageDmaEngine::init_with_max_slab_on_numa_and_nodes(
+                            slice_geom,
                             max_tile_slab_bytes,
                             cfg.cuda_context,
                             hint_ptr,
+                            cfg.rank0_numa_node,
+                            cfg.numa_nodes.as_deref(),
                         ) {
                             Ok(eng) => stage_dma = Some(eng),
                             Err(e) => {
@@ -8372,5 +8525,124 @@ mod p64_tests {
             assert!(rel < 1e-5, "SMT/M1 parity failed: rel_l2={rel}");
         }
         drop(eng);
+    }
+}
+
+#[cfg(test)]
+mod t1_host_generalization_tests {
+    use super::*;
+
+    #[test]
+    fn test_max_lanes_per_node_is_at_least_64_and_static_partition_capacity() {
+        assert!(MAX_LANES_PER_NODE >= 64, "MAX_LANES_PER_NODE={}", MAX_LANES_PER_NODE);
+
+        let topo_2x64 = NumaTopology::synthetic_uniform(2, 64);
+        let min_2x64 = topo_2x64.node_cpus.iter().map(Vec::len).min().unwrap();
+        assert_eq!(resolve_lane_plan(min_2x64, 24, 32), (24, 32));
+        assert_eq!(resolve_lane_plan(min_2x64, 48, 64), (48, 64));
+        assert_eq!(resolve_lane_plan(min_2x64, 80, 96), (64, 64));
+
+        // 8-NUMA 16-CPU/node host topology clamps requested 48/24 lanes cleanly without panicking.
+        let topo_8x16 = NumaTopology::synthetic_uniform(8, 16);
+        let min_8x16 = topo_8x16.node_cpus.iter().map(Vec::len).min().unwrap();
+        assert_eq!(resolve_lane_plan(min_8x16, 48, 0), (16, 16));
+        assert_eq!(resolve_lane_plan(min_8x16, 24, 32), (16, 16));
+
+        let topo_1x64 = NumaTopology::synthetic_uniform(1, 64);
+        let min_1x64 = topo_1x64.node_cpus.iter().map(Vec::len).min().unwrap();
+        assert_eq!(resolve_lane_plan(min_1x64, 48, 0), (48, 48));
+    }
+
+    #[test]
+    fn test_synthetic_numa_topology_and_subset() {
+        let t2 = NumaTopology::synthetic_uniform(2, 64);
+        assert_eq!(t2.num_nodes, 2);
+        assert_eq!(t2.node_ids, vec![0, 1]);
+        assert_eq!(t2.node_cpus[1].len(), 64);
+
+        let sub1 = t2.subset(&[1]).unwrap();
+        assert_eq!(sub1.num_nodes, 1);
+        assert_eq!(sub1.node_ids, vec![1]);
+        assert_eq!(sub1.node_cpus[0], t2.node_cpus[1]);
+
+        let t8 = NumaTopology::synthetic_uniform(8, 16);
+        let sub8 = t8.subset(&[4, 5, 6, 7]).unwrap();
+        assert_eq!(sub8.num_nodes, 4);
+        assert_eq!(sub8.node_ids, vec![4, 5, 6, 7]);
+
+        assert!(t2.subset(&[]).is_err());
+        assert!(t2.subset(&[0, 0]).is_err());
+        assert!(t2.subset(&[99]).is_err());
+    }
+
+    #[test]
+    fn test_48_lanes_and_node1_subset_engine_parity() {
+        let geom = MoeGeometry {
+            hidden: 256,
+            inter: 256,
+            num_experts: 8,
+            act: GatedAct::ClampedSwiGlu { limit: 7.0 },
+        };
+        let live_topo = NumaTopology::detect();
+        let live_min_cpus = live_topo.node_cpus.iter().map(Vec::len).min().unwrap_or(1).max(1);
+        let (expected_48, _) = resolve_lane_plan(live_min_cpus, 48, 0);
+        let mut eng48 = HostExpertEngine::new_synthetic(geom, 8, 48, false, false).unwrap();
+        assert_eq!(eng48.exec.lanes_per_node, expected_48);
+
+        let h_blks = geom.hidden / 32;
+        let x_mxfp8 = vec![0x38u8; 4 * geom.hidden];
+        let x_scales = vec![125u8; 4 * h_blks];
+        let routes = vec![
+            CpuRoute { expert_id: 0, token_id: 0, flags: 0, weight: 0.5 },
+            CpuRoute { expert_id: 1, token_id: 1, flags: 0, weight: 0.5 },
+            CpuRoute { expert_id: 2, token_id: 2, flags: 0, weight: 0.5 },
+            CpuRoute { expert_id: 3, token_id: 3, flags: 0, weight: 0.5 },
+        ];
+        let ref48 = eng48.forward_scalar_ref(&x_mxfp8, &x_scales, &routes, 4);
+        let mut out48 = vec![0.0f32; 4 * geom.hidden];
+        eng48.forward_mxfp8(4, &x_mxfp8, &x_scales, &routes, &mut out48);
+        assert!(eng48.exec.use_static_partition.load(Ordering::Relaxed));
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for (&a, &b) in ref48.iter().zip(out48.iter()) {
+            let d = (a - b) as f64;
+            sq_err += d * d;
+            sq_ref += (a as f64) * (a as f64);
+        }
+        assert!((sq_err / sq_ref.max(1e-30)).sqrt() < 1e-5);
+
+        if live_topo.num_nodes >= 2 {
+            let n1 = live_topo.node_ids[1];
+            let sub = live_topo.subset(&[n1]).unwrap();
+            let expected_24 = resolve_lane_plan(sub.node_cpus[0].len().max(1), 24, 0).0;
+            let shard = NodeWeightShard::alloc_synthetic_with_formats_on_node(
+                geom, 1, 0, n1, &[ExpertFormat::Mxfp4Block32], 8, false,
+            ).unwrap();
+            let mut sub_eng = HostExpertEngine::from_shards_with_topology(geom, vec![shard], 24, false, &sub).unwrap();
+            assert_eq!(sub_eng.exec.num_nodes, 1);
+            assert_eq!(sub_eng.exec.lanes_per_node, expected_24);
+            let ref_s = sub_eng.forward_scalar_ref(&x_mxfp8, &x_scales, &routes, 4);
+            let mut out_s = vec![0.0f32; 4 * geom.hidden];
+            sub_eng.forward_mxfp8(4, &x_mxfp8, &x_scales, &routes, &mut out_s);
+            let mut s_err = 0.0f64;
+            let mut s_ref = 0.0f64;
+            for (&a, &b) in ref_s.iter().zip(out_s.iter()) {
+                let d = (a - b) as f64;
+                s_err += d * d;
+                s_ref += (a as f64) * (a as f64);
+            }
+            assert!((s_err / s_ref.max(1e-30)).sqrt() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_node0_spill_mask_for_topology() {
+        assert_eq!(node0_spill_mask_for_topology(0, &[0]), 0);
+        assert_eq!(node0_spill_mask_for_topology(1, &[1]), 0);
+        assert_eq!(node0_spill_mask_for_topology(0, &[0, 1]), 0x02);
+        assert_eq!(node0_spill_mask_for_topology(0, &[0, 1, 2, 3, 4, 5, 6, 7]), 0xFE);
+        assert_eq!(node0_spill_mask_for_topology(0, &[0, 1, 2, 3]), 0x0E);
+        assert_eq!(node0_spill_mask_for_topology(0, &[0, 2, 3]), 0x0C);
+        assert_eq!(node0_spill_mask_for_topology(4, &[4, 5, 6, 7]), 0);
     }
 }

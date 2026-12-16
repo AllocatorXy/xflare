@@ -35,7 +35,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONTRACT_PATH = REPO_ROOT / "tools" / "upstream_contracts.json"
-DEFAULT_ENV_ROOT = Path(os.environ.get("XFLARE_ENV", "/data/fast/nvme1/xflare-env"))
+DEFAULT_ENV_ROOT = Path(os.environ.get("XFLARE_ENV_ROOT") or os.environ.get("XFLARE_ENV") or "/data/fast/nvme1/xflare-env")
 
 
 # Declarative specification of every upstream symbol XFlare depends on.
@@ -278,6 +278,8 @@ RUST_HELIOS_TOKENS: list[str] = [
     "embedding_table_workers",
     "prefix_cache",
     "mtp_draft_tokens",
+    "embedding_table_storage",
+    "RankPeers",
 ]
 
 
@@ -501,8 +503,9 @@ def main() -> int:
     current = inspect_current_upstream(env_root)
 
     if args.cargo_check:
+        runtime_manifest = REPO_ROOT / "crates" / "xflare-runtime" / "Cargo.toml"
         rc_cargo = subprocess.run(
-            ["cargo", "check", "--manifest-path", str(REPO_ROOT / "crates" / "xflare-runtime" / "Cargo.toml")],
+            ["cargo", "check", "--locked", "--manifest-path", str(runtime_manifest)],
             capture_output=True,
             text=True,
         )

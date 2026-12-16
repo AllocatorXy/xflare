@@ -400,6 +400,20 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
     }
 }
 
+/// Resolve a shard or sub-manifest entry relative to its parent manifest directory when relative.
+pub fn resolve_shard_path(manifest_path: &Path, shard_entry: &str) -> PathBuf {
+    let raw = PathBuf::from(shard_entry);
+    if raw.is_absolute() {
+        raw
+    } else {
+        manifest_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.join(&raw))
+            .unwrap_or(raw)
+    }
+}
+
 /// Load one NUMA node's `.xfw` shard (v1 or v2) with optional VRAM-exclusive / NVMe-cold-tail tiering.
 pub fn load_node_shard_xfw_tiered(
     path: &Path,
@@ -407,24 +421,45 @@ pub fn load_node_shard_xfw_tiered(
     node_cpus: &[usize],
     plan: Option<&TieredPoolPlan>,
 ) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
-    load_node_shard_xfw_tiered_with_reserve(path, expected_node, node_cpus, plan, 0)
+    load_node_shard_xfw_tiered_on_node(path, expected_node, expected_node, node_cpus, plan)
 }
 
-fn load_node_shard_xfw_tiered_with_reserve(
+/// Load one logical shard (`expected_shard_id`) onto physical Linux NUMA node `phys_numa_node`.
+pub fn load_node_shard_xfw_tiered_on_node(
     path: &Path,
-    expected_node: usize,
+    expected_shard_id: usize,
+    phys_numa_node: usize,
     node_cpus: &[usize],
     plan: Option<&TieredPoolPlan>,
+) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
+    load_node_shard_xfw_tiered_on_node_with_reserve(
+        path,
+        expected_shard_id,
+        phys_numa_node,
+        node_cpus,
+        plan,
+        0,
+        0,
+    )
+}
+
+fn load_node_shard_xfw_tiered_on_node_with_reserve(
+    path: &Path,
+    expected_shard_id: usize,
+    phys_numa_node: usize,
+    node_cpus: &[usize],
+    plan: Option<&TieredPoolPlan>,
+    spill_mask: u64,
     node0_reserve_bytes: usize,
 ) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
     let mut f_hdr = File::open(path)?;
     let mut page = [0u8; XFW_HEADER_BYTES];
     f_hdr.read_exact(&mut page)?;
     let (hdr, ext_opt) = XfwHeader::from_page_bytes(&page)?;
-    if hdr.node_id as usize != expected_node {
+    if hdr.node_id as usize != expected_shard_id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Shard {:?} has node_id={}, expected {}", path, hdr.node_id, expected_node),
+            format!("Shard {:?} has node_id={}, expected {}", path, hdr.node_id, expected_shard_id),
         ));
     }
     drop(f_hdr);
@@ -444,7 +479,7 @@ fn load_node_shard_xfw_tiered_with_reserve(
         } else {
             let i_n = (hdr.inter / hdr.num_nodes) as usize;
             let h_n = (hdr.hidden / hdr.num_nodes) as usize;
-            (expected_node * i_n, i_n, expected_node * h_n, h_n)
+            (expected_shard_id * i_n, i_n, expected_shard_id * h_n, h_n)
         };
 
     // Fast legacy full-file sequential path when no experts are skipped
@@ -455,11 +490,11 @@ fn load_node_shard_xfw_tiered_with_reserve(
     if !is_tiered {
         let total_payload = hdr.total_payload_bytes as usize;
         let payload_off = hdr.payload_offset as i64;
-        let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve(
-            expected_node,
+        let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve_mask(
+            phys_numa_node,
             total_payload,
-            hdr.num_nodes as usize,
-            if expected_node == 0 { node0_reserve_bytes } else { 0 },
+            spill_mask,
+            if spill_mask != 0 { node0_reserve_bytes } else { 0 },
         )?;
 
         let file = std::fs::OpenOptions::new()
@@ -666,11 +701,11 @@ fn load_node_shard_xfw_tiered_with_reserve(
     }
 
     let total_ram_bytes = cur_ram_base.max(4096);
-    let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve(
-        expected_node,
+    let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve_mask(
+        phys_numa_node,
         total_ram_bytes,
-        hdr.num_nodes as usize,
-        if expected_node == 0 { node0_reserve_bytes } else { 0 },
+        spill_mask,
+        if spill_mask != 0 { node0_reserve_bytes } else { 0 },
     )?;
 
     let can_direct = runs.iter().all(|&(d, r, len)| (d & 4095) == 0 && (r & 4095) == 0 && (len & 4095) == 0);
@@ -797,39 +832,58 @@ pub fn load_node_shard_xfw(
     load_node_shard_xfw_tiered(path, expected_node, node_cpus, None)
 }
 
-/// Load all 8 NUMA shards in parallel with an optional `PoolTierConfig` (Scheme A + Stage 1.5).
+/// Load pool shards in parallel onto host NUMA nodes with an optional `PoolTierConfig`.
 pub fn load_pool_tiered(
     manifest_path: &Path,
     tier_cfg: &PoolTierConfig,
 ) -> io::Result<(XfwPoolManifest, MoeGeometry, TieredPoolPlan, Vec<NodeWeightShard>)> {
+    let topo = NumaTopology::detect();
+    load_pool_tiered_with_topology(manifest_path, tier_cfg, &topo)
+}
+
+/// Load pool shards in parallel onto an explicit `NumaTopology` (full host or subset).
+pub fn load_pool_tiered_with_topology(
+    manifest_path: &Path,
+    tier_cfg: &PoolTierConfig,
+    topo: &NumaTopology,
+) -> io::Result<(XfwPoolManifest, MoeGeometry, TieredPoolPlan, Vec<NodeWeightShard>)> {
     let text = std::fs::read_to_string(manifest_path)?;
     let manifest: XfwPoolManifest = serde_json::from_str(&text)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let topo = NumaTopology::detect();
     if manifest.shard_files.is_empty() || manifest.shard_files.len() > topo.num_nodes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Manifest has {} shards, host has {} NUMA nodes", manifest.shard_files.len(), topo.num_nodes),
+            format!(
+                "Manifest has {} shards, active NUMA topology has {} nodes (node_ids={:?})",
+                manifest.shard_files.len(),
+                topo.num_nodes,
+                topo.node_ids
+            ),
         ));
     }
 
     let plan = Arc::new(build_tier_plan(manifest.num_layers, manifest.num_experts, tier_cfg));
     let use_plan = !tier_cfg.is_full_ram();
 
-    let mut handles = Vec::with_capacity(topo.num_nodes);
+    let mut handles = Vec::with_capacity(manifest.shard_files.len());
     let node0_reserve = tier_cfg.node0_reserve_bytes;
+    let active_nodes = &topo.node_ids[..manifest.shard_files.len()];
     for (n, p_str) in manifest.shard_files.iter().enumerate() {
-        let path = PathBuf::from(p_str);
+        let path = resolve_shard_path(manifest_path, p_str);
+        let phys_node = topo.node_ids[n];
+        let spill_mask = crate::node0_spill_mask_for_topology(phys_node, active_nodes);
         let cpus = topo.node_cpus[n].clone();
         let plan_n = Arc::clone(&plan);
         handles.push(thread::spawn(move || {
             crate::pin_current_thread(cpus[0]);
-            load_node_shard_xfw_tiered_with_reserve(
+            load_node_shard_xfw_tiered_on_node_with_reserve(
                 &path,
                 n,
+                phys_node,
                 &cpus,
                 if use_plan { Some(&plan_n) } else { None },
-                if n == 0 { node0_reserve } else { 0 },
+                spill_mask,
+                if spill_mask != 0 { node0_reserve } else { 0 },
             )
         }));
     }
@@ -861,4 +915,25 @@ pub fn write_xfw_header(file: &mut File, hdr: &XfwHeader) -> io::Result<()> {
 pub fn write_xfw_header_v2(file: &mut File, hdr: &XfwHeader, ext: &XfwHeaderV2Ext) -> io::Result<()> {
     let page = hdr.to_page_bytes_v2(ext);
     file.write_all(&page)
+}
+
+#[cfg(test)]
+mod xfw_path_tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_shard_path_relative_and_absolute() {
+        assert_eq!(
+            resolve_shard_path(Path::new("/tmp/pool/manifest.json"), "node0.xfw"),
+            PathBuf::from("/tmp/pool/node0.xfw")
+        );
+        assert_eq!(
+            resolve_shard_path(Path::new("manifest.json"), "node0.xfw"),
+            PathBuf::from("node0.xfw")
+        );
+        assert_eq!(
+            resolve_shard_path(Path::new("/tmp/pool/manifest.json"), "/var/pool/node0.xfw"),
+            PathBuf::from("/var/pool/node0.xfw")
+        );
+    }
 }

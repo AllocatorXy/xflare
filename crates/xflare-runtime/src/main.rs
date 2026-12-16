@@ -229,26 +229,152 @@ fn validate_core_mailbox_abi(path: &Path) -> Result<(), String> {
 
 
 fn gpu_numa_node_hint(dev_id: usize, numa_nodes: usize) -> Option<usize> {
-    if numa_nodes <= 1 {
-        return Some(0);
-    }
-    if numa_nodes == 2 {
-        // Dual-socket 8-GPU topology: GPUs 0..3 -> Socket 0 (Node 0), GPUs 4..7 -> Socket 1 (Node 1)
-        return Some(if dev_id >= 4 { 1 } else { 0 });
-    }
-    if numa_nodes == 8 {
-        return Some(if dev_id >= 4 { 4 } else { 0 });
-    }
-    Some(dev_id % numa_nodes)
+    xflare_cpu::numa::detect_gpu_numa_node(dev_id, numa_nodes)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+struct CliConfig {
+    core_path: PathBuf,
+    pool_manifest: Option<PathBuf>,
+    bind: String,
+    served_name: Option<String>,
+    api_key: Option<String>,
+    api_key_file: Option<PathBuf>,
+    lanes_per_node: usize,
+    hot_slots: usize,
+    prestash_k: usize,
+    dyn_swaps: usize,
+    seed_profile: Option<PathBuf>,
+    dump_profile: Option<PathBuf>,
+    use_nta: bool,
+    verify_weights: bool,
+    inspect_only: bool,
+    console_telemetry: bool,
+    boot_warmup: bool,
+    engram_cache_gib: f64,
+    engram_workers: Option<usize>,
+    engram_storage: Option<flare_helios::engram::Storage>,
+    host_kv_gib: f64,
+    mtp_draft_tokens: Option<usize>,
+    scheduler_policy: Option<String>,
+    spec_fixed_width: Option<usize>,
+    adaptive_alpha: Option<f64>,
+    vram_exclusive: bool,
+    cold_tail_pct: f64,
+    publisher_keys: Vec<PathBuf>,
+    devices: Vec<usize>,
+    max_concurrency_arg: Option<usize>,
+    numa_nodes: Option<Vec<usize>>,
+}
+
+impl std::fmt::Debug for CliConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliConfig")
+            .field("core_path", &self.core_path)
+            .field("pool_manifest", &self.pool_manifest)
+            .field("bind", &self.bind)
+            .field("served_name", &self.served_name)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_file", &self.api_key_file)
+            .field("lanes_per_node", &self.lanes_per_node)
+            .field("hot_slots", &self.hot_slots)
+            .field("prestash_k", &self.prestash_k)
+            .field("dyn_swaps", &self.dyn_swaps)
+            .field("engram_storage", &self.engram_storage)
+            .field("engram_cache_gib", &self.engram_cache_gib)
+            .field("devices", &self.devices)
+            .field("max_concurrency_arg", &self.max_concurrency_arg)
+            .field("numa_nodes", &self.numa_nodes)
+            .finish()
+    }
+}
+
+fn parse_engram_storage(
+    raw: &str,
+) -> Result<Option<flare_helios::engram::Storage>, Box<dyn std::error::Error>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "ram" => Ok(Some(flare_helios::engram::Storage::Ram)),
+        "disk" => Ok(Some(flare_helios::engram::Storage::Disk)),
+        other => Err(format!(
+            "Invalid --engram-storage '{other}' (expected auto, ram, or disk)"
+        )
+        .into()),
+    }
+}
+
+fn resolve_api_key(
+    api_key: Option<String>,
+    api_key_file: Option<&Path>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    if api_key.is_some() && api_key_file.is_some() {
+        return Err("Conflicting --api-key and --api-key-file; specify at most one".into());
+    }
+    if let Some(path) = api_key_file {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            format!("Failed to read --api-key-file '{}': {e}", path.display())
+        })?;
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "--api-key-file '{}' is empty or whitespace-only; refusing fail-open auth",
+                path.display()
+            )
+            .into());
+        }
+        return Ok(Some(trimmed));
+    }
+    if let Some(inline) = api_key {
+        let trimmed = inline.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("--api-key must be non-empty; refusing fail-open auth".into());
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(None)
+}
+
+fn apply_engram_load_options(
+    opts: &mut LoadOptions,
+    storage: Option<flare_helios::engram::Storage>,
+    cache_gib: f64,
+    workers: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if storage == Some(flare_helios::engram::Storage::Ram) && cache_gib > 0.0 {
+        return Err(
+            "--engram-storage ram cannot be combined with --engram-cache-gib > 0 (RAM storage loads full Engram tables without disk row cache)"
+                .into(),
+        );
+    }
+    if storage.is_some() {
+        opts.embedding_table_storage = storage;
+    }
+    if cache_gib > 0.0 {
+        opts.embedding_table_cache_bytes = Some((cache_gib * (1u64 << 30) as f64) as u64);
+    }
+    if let Some(w) = workers {
+        opts.embedding_table_workers = Some(w);
+    }
+    Ok(())
+}
+
+fn next_arg<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<&'a str, Box<dyn std::error::Error>> {
+    *idx += 1;
+    args.get(*idx)
+        .map(String::as_str)
+        .ok_or_else(|| format!("Missing value for {flag}").into())
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliConfig, Box<dyn std::error::Error>> {
     let mut core_path: Option<PathBuf> = None;
     let mut pool_manifest: Option<PathBuf> = None;
     let mut bind = String::from("127.0.0.1:39504");
     let mut served_name: Option<String> = None;
     let mut api_key: Option<String> = None;
+    let mut api_key_file: Option<PathBuf> = None;
     let mut lanes_per_node: usize = 8;
     let mut hot_slots: usize = 60;
     let mut prestash_k: usize = 6;
@@ -262,6 +388,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut boot_warmup = true;
     let mut engram_cache_gib: f64 = 0.0;
     let mut engram_workers: Option<usize> = None;
+    let mut engram_storage: Option<flare_helios::engram::Storage> = None;
     let mut host_kv_gib: f64 = 0.0;
     let mut mtp_draft_tokens: Option<usize> = None;
     let mut scheduler_policy: Option<String> = None;
@@ -272,34 +399,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut publisher_keys: Vec<PathBuf> = Vec::new();
     let mut devices: Vec<usize> = vec![0];
     let mut max_concurrency_arg: Option<usize> = None;
+    let mut numa_nodes: Option<Vec<usize>> = None;
 
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
-            "--core" => { i += 1; core_path = Some(PathBuf::from(&args[i])); }
-            "--pool" => { i += 1; pool_manifest = Some(PathBuf::from(&args[i])); }
-            "--bind" => { i += 1; bind = args[i].clone(); }
-            "--served-model-name" => { i += 1; served_name = Some(args[i].clone()); }
-            "--api-key" => { i += 1; api_key = Some(args[i].clone()); }
-            "--lanes-per-node" => { i += 1; lanes_per_node = args[i].parse()?; }
-            "--hot-slots" => { i += 1; hot_slots = args[i].parse()?; }
-            "--prestash-k" => { i += 1; prestash_k = args[i].parse()?; }
-            "--dyn-swaps" => { i += 1; dyn_swaps = args[i].parse()?; }
-            "--seed-profile" => { i += 1; seed_profile = Some(PathBuf::from(&args[i])); }
-            "--dump-profile" => { i += 1; dump_profile = Some(PathBuf::from(&args[i])); }
-            "--engram-cache-gib" => { i += 1; engram_cache_gib = args[i].parse()?; }
-            "--engram-workers" => { i += 1; engram_workers = Some(args[i].parse()?); }
-            "--host-kv-gib" => { i += 1; host_kv_gib = args[i].parse()?; }
-            "--mtp-draft-tokens" => { i += 1; mtp_draft_tokens = Some(args[i].parse()?); }
-            "--scheduler-policy" => { i += 1; scheduler_policy = Some(args[i].clone()); }
-            "--spec-fixed-width" => { i += 1; spec_fixed_width = Some(args[i].parse()?); }
-            "--adaptive-alpha" => { i += 1; adaptive_alpha = Some(args[i].parse()?); }
+        let flag = args[i].as_str();
+        match flag {
+            "--core" => { core_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?)); }
+            "--pool" => { pool_manifest = Some(PathBuf::from(next_arg(args, &mut i, flag)?)); }
+            "--bind" => { bind = next_arg(args, &mut i, flag)?.to_owned(); }
+            "--served-model-name" => { served_name = Some(next_arg(args, &mut i, flag)?.to_owned()); }
+            "--api-key" => { api_key = Some(next_arg(args, &mut i, flag)?.to_owned()); }
+            "--api-key-file" => { api_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?)); }
+            "--lanes-per-node" => { lanes_per_node = next_arg(args, &mut i, flag)?.parse()?; }
+            "--hot-slots" => { hot_slots = next_arg(args, &mut i, flag)?.parse()?; }
+            "--prestash-k" => { prestash_k = next_arg(args, &mut i, flag)?.parse()?; }
+            "--dyn-swaps" => { dyn_swaps = next_arg(args, &mut i, flag)?.parse()?; }
+            "--seed-profile" => { seed_profile = Some(PathBuf::from(next_arg(args, &mut i, flag)?)); }
+            "--dump-profile" => { dump_profile = Some(PathBuf::from(next_arg(args, &mut i, flag)?)); }
+            "--engram-cache-gib" => { engram_cache_gib = next_arg(args, &mut i, flag)?.parse()?; }
+            "--engram-workers" => { engram_workers = Some(next_arg(args, &mut i, flag)?.parse()?); }
+            "--engram-storage" => { engram_storage = parse_engram_storage(next_arg(args, &mut i, flag)?)?; }
+            "--numa-nodes" => { numa_nodes = Some(xflare_cpu::numa::parse_numa_nodes_csv(next_arg(args, &mut i, flag)?)?); }
+            "--host-kv-gib" => { host_kv_gib = next_arg(args, &mut i, flag)?.parse()?; }
+            "--mtp-draft-tokens" => { mtp_draft_tokens = Some(next_arg(args, &mut i, flag)?.parse()?); }
+            "--scheduler-policy" => { scheduler_policy = Some(next_arg(args, &mut i, flag)?.to_owned()); }
+            "--spec-fixed-width" => { spec_fixed_width = Some(next_arg(args, &mut i, flag)?.parse()?); }
+            "--adaptive-alpha" => { adaptive_alpha = Some(next_arg(args, &mut i, flag)?.parse()?); }
             "--vram-exclusive" => { vram_exclusive = true; }
-            "--cold-tail-pct" => { i += 1; cold_tail_pct = args[i].parse()?; }
-            "--publisher-keys" => { i += 1; publisher_keys.push(PathBuf::from(&args[i])); }
+            "--cold-tail-pct" => { cold_tail_pct = next_arg(args, &mut i, flag)?.parse()?; }
+            "--publisher-keys" => { publisher_keys.push(PathBuf::from(next_arg(args, &mut i, flag)?)); }
             "--devices" => {
-                i += 1;
-                devices = args[i]
+                let raw_devs = next_arg(args, &mut i, flag)?;
+                devices = raw_devs
                     .split(',')
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| s.trim().parse::<usize>())
@@ -308,21 +440,107 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("--devices must specify at least one GPU index".into());
                 }
             }
-            "--max-concurrency" => { i += 1; max_concurrency_arg = Some(args[i].parse()?); }
+            "--max-concurrency" => { max_concurrency_arg = Some(next_arg(args, &mut i, flag)?.parse()?); }
             "--no-nta" => { use_nta = false; }
             "--verify-weights" => { verify_weights = true; }
             "--inspect-only" => { inspect_only = true; }
             "--console-telemetry" => { console_telemetry = true; }
             "--no-warmup" => { boot_warmup = false; }
             other => {
-                eprintln!("Unknown argument: {other}");
-                std::process::exit(2);
+                return Err(format!("Unknown argument: {other}").into());
             }
         }
         i += 1;
     }
 
+    if api_key.is_some() && api_key_file.is_some() {
+        return Err("Conflicting --api-key and --api-key-file; specify at most one".into());
+    }
     let core_path = core_path.ok_or("Missing required --core <PATH>")?;
+    Ok(CliConfig {
+        core_path,
+        pool_manifest,
+        bind,
+        served_name,
+        api_key,
+        api_key_file,
+        lanes_per_node,
+        hot_slots,
+        prestash_k,
+        dyn_swaps,
+        seed_profile,
+        dump_profile,
+        use_nta,
+        verify_weights,
+        inspect_only,
+        console_telemetry,
+        boot_warmup,
+        engram_cache_gib,
+        engram_workers,
+        engram_storage,
+        host_kv_gib,
+        mtp_draft_tokens,
+        scheduler_policy,
+        spec_fixed_width,
+        adaptive_alpha,
+        vram_exclusive,
+        cold_tail_pct,
+        publisher_keys,
+        devices,
+        max_concurrency_arg,
+        numa_nodes,
+    })
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let cli = parse_cli_args(&args)?;
+    let core_path = cli.core_path;
+    let pool_manifest = cli.pool_manifest;
+    let bind = cli.bind;
+    let served_name = cli.served_name;
+    let auth_source = if cli.api_key_file.is_some() {
+        "api-key-file"
+    } else if cli.api_key.is_some() {
+        "inline-api-key"
+    } else {
+        "disabled"
+    };
+    let cli_api_key = cli.api_key;
+    let cli_api_key_file = cli.api_key_file;
+    let lanes_per_node = cli.lanes_per_node;
+    let hot_slots = cli.hot_slots;
+    let prestash_k = cli.prestash_k;
+    let dyn_swaps = cli.dyn_swaps;
+    let seed_profile = cli.seed_profile;
+    let dump_profile = cli.dump_profile;
+    let use_nta = cli.use_nta;
+    let verify_weights = cli.verify_weights;
+    let inspect_only = cli.inspect_only;
+    let console_telemetry = cli.console_telemetry;
+    let boot_warmup = cli.boot_warmup;
+    let engram_cache_gib = cli.engram_cache_gib;
+    let engram_workers = cli.engram_workers;
+    let engram_storage = cli.engram_storage;
+    let host_kv_gib = cli.host_kv_gib;
+    let mtp_draft_tokens = cli.mtp_draft_tokens;
+    let scheduler_policy = cli.scheduler_policy;
+    let spec_fixed_width = cli.spec_fixed_width;
+    let adaptive_alpha = cli.adaptive_alpha;
+    let vram_exclusive = cli.vram_exclusive;
+    let cold_tail_pct = cli.cold_tail_pct;
+    let publisher_keys = cli.publisher_keys;
+    let devices = cli.devices;
+    let max_concurrency_arg = cli.max_concurrency_arg;
+    let cli_numa_nodes = cli.numa_nodes;
+
+    let api_key = if inspect_only {
+        None
+    } else {
+        let k = resolve_api_key(cli_api_key, cli_api_key_file.as_deref())?;
+        eprintln!("[xflare-serve] HTTP Bearer auth mode: {}", auth_source);
+        k
+    };
     let t_boot = Instant::now();
     let publishers = load_publishers(&publisher_keys)?;
     eprintln!(
@@ -349,31 +567,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Interleave host heap allocations (`cpu_thread` + Helios Host-RAM KV Offload + Frontend/Vision)
     // across NUMA Nodes 1..7 (`0xFE` or `XFLARE_HOST_NUMA_MASK`) BEFORE spawning threads, while every
     // per-node `NumaBuffer` weight shard still binds strictly to its own node via `SYS_mbind(MPOL_BIND)`!
-    let numa_nodes = std::fs::read_dir("/sys/devices/system/node")
-        .ok()
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
-                })
-                .count()
-        })
-        .unwrap_or(1);
+    let numa_nodes = xflare_cpu::numa::detect_numa_nodes_count();
+    let set_host_policy = numa_nodes >= 2 || cli_numa_nodes.is_some();
     const MPOL_DEFAULT: libc::c_int = 0;
     const MPOL_INTERLEAVE: libc::c_int = 3;
     const SYS_SET_MEMPOLICY: libc::c_long = 238;
-    if numa_nodes >= 2 {
-        // Interleave Helios heap, Host-RAM KV, and Engram cache across all non-Node-0 NUMA nodes
-        // (`0xFE` on 8-NUMA) to maximize aggregate DDR5 channel bandwidth while keeping Node 0
-        // clean for CUDA driver + mapped-host mailbox (empirically beats 3-node `0x0E` on c=1/c=4).
-        let default_mask: u64 = ((1u64 << numa_nodes.min(64)) - 1) & !1u64;
-        let mask: u64 = std::env::var("XFLARE_HOST_NUMA_MASK")
-            .ok()
-            .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-            .filter(|&m| m != 0)
-            .unwrap_or(default_mask);
+    if set_host_policy {
+        let mask = xflare_cpu::numa::resolve_interleave_mask(
+            xflare_cpu::numa::InterleavePurpose::HostHeap,
+            numa_nodes,
+            cli_numa_nodes.as_deref(),
+        );
         let rc = unsafe {
             libc::syscall(
                 SYS_SET_MEMPOLICY,
@@ -415,7 +619,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stg_len_slot = Arc::clone(&stage_nbytes_slot);
             let ctx_slot = Arc::clone(&cuda_ctx_slot);
             let peers_slot = Arc::clone(&tp_peers_slot);
-            let r0_numa = if world_size > 1 { gpu_numa_node_hint(devices[0], numa_nodes) } else { None };
+            let r0_numa = if world_size > 1 {
+                let n0 = gpu_numa_node_hint(devices[0], numa_nodes);
+                eprintln!("[xflare-serve] TP{} rank 0 (GPU {}) Stage-DMA NUMA affinity: {:?}", world_size, devices[0], n0);
+                n0
+            } else {
+                None
+            };
             let ctx_ready = Arc::clone(&cuda_ready_flag);
             let ready_flag = Arc::clone(&pool_ready);
             let fail_flag = Arc::clone(&pool_failed);
@@ -426,6 +636,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let dump_p = dump_profile.clone();
             let seed_p = seed_profile.clone();
             let core_for_tier = core_path.clone();
+            let numa_nodes_worker = cli_numa_nodes.clone();
             cpu_thread = Some(thread::spawn(move || {
                 let t_pool = Instant::now();
                 let mut explicit_hot: Option<Vec<Vec<u16>>> = None;
@@ -492,7 +703,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         0
                     },
                 };
-                match HostExpertEngine::from_xfw_pool_tiered(&pool_path, lanes_per_node, use_nta, &tier_cfg) {
+                match HostExpertEngine::from_xfw_pool_tiered_on_nodes(
+                    &pool_path,
+                    lanes_per_node,
+                    use_nta,
+                    &tier_cfg,
+                    numa_nodes_worker.as_deref(),
+                ) {
                     Ok((xfw_manifest, mut engine)) => {
                         let ram_slots_l0 = engine
                             .tier_plan
@@ -583,6 +800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     tp_world: world_size,
                                     tp_peers,
                                     rank0_numa_node: r0_numa,
+                                    numa_nodes: numa_nodes_worker.clone(),
                                 };
                                 let mb = unsafe { &*(addr as *const XFlareMailbox) };
                                 engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);
@@ -601,11 +819,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut load_options = LoadOptions::default();
-    if engram_cache_gib > 0.0 {
-        load_options.embedding_table_cache_bytes = Some((engram_cache_gib * (1u64 << 30) as f64) as u64);
-    }
-    if let Some(w) = engram_workers {
-        load_options.embedding_table_workers = Some(w);
+    apply_engram_load_options(&mut load_options, engram_storage, engram_cache_gib, engram_workers)?;
+    if let Some(st) = engram_storage {
+        eprintln!("[xflare-serve] Engram storage mode: {:?}", st);
     }
     if host_kv_gib > 0.0 {
         let bytes = (host_kv_gib * (1u64 << 30) as f64) as u64;
@@ -1002,7 +1218,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => eprintln!("[xflare-serve] WARNING: boot self-warmup skipped/failed (continuing)"),
         }
     }
-    if numa_nodes >= 2 {
+    if set_host_policy {
         unsafe {
             let _ = libc::syscall(SYS_SET_MEMPOLICY, MPOL_DEFAULT, std::ptr::null::<u64>(), 0usize);
         }
@@ -1182,5 +1398,127 @@ mod tests {
         );
         assert!(validate_core_mailbox_abi(&p_sz).unwrap_err().contains("XFlareMailbox struct size"));
         let _ = fs::remove_file(p_sz);
+    }
+
+    #[test]
+    fn test_parse_engram_storage_variants() {
+        assert!(parse_engram_storage("auto").unwrap().is_none());
+        assert!(parse_engram_storage(" Auto ").unwrap().is_none());
+        assert_eq!(parse_engram_storage("ram").unwrap(), Some(flare_helios::engram::Storage::Ram));
+        assert_eq!(parse_engram_storage("disk").unwrap(), Some(flare_helios::engram::Storage::Disk));
+        assert!(parse_engram_storage("nvme").is_err());
+    }
+
+    #[test]
+    fn test_resolve_api_key_file_and_conflict() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let key_path = std::env::temp_dir().join(format!("xflare-key-test-{nanos}.txt"));
+        fs::write(&key_path, "  sk-test-secret-123\n").unwrap();
+
+        assert_eq!(
+            resolve_api_key(None, Some(&key_path)).unwrap().as_deref(),
+            Some("sk-test-secret-123")
+        );
+
+        let empty_path = std::env::temp_dir().join(format!("xflare-key-empty-{nanos}.txt"));
+        fs::write(&empty_path, "  \n").unwrap();
+        assert!(resolve_api_key(None, Some(&empty_path)).is_err());
+        assert!(resolve_api_key(Some("   ".into()), None).is_err());
+        assert_eq!(
+            resolve_api_key(Some("sk-inline".into()), None).unwrap().as_deref(),
+            Some("sk-inline")
+        );
+        assert!(resolve_api_key(None, None).unwrap().is_none());
+
+        let missing_path = std::env::temp_dir().join(format!("xflare-key-missing-{nanos}.txt"));
+        assert!(resolve_api_key(None, Some(&missing_path)).is_err());
+        assert!(resolve_api_key(Some("inline".into()), Some(&key_path)).is_err());
+
+        let _ = fs::remove_file(&key_path);
+        let _ = fs::remove_file(&empty_path);
+    }
+
+    #[test]
+    fn test_apply_engram_load_options() {
+        let mut opts = LoadOptions::default();
+        apply_engram_load_options(&mut opts, None, 0.0, None).unwrap();
+        assert!(opts.embedding_table_storage.is_none());
+        apply_engram_load_options(&mut opts, Some(flare_helios::engram::Storage::Ram), 0.0, Some(4)).unwrap();
+        assert_eq!(opts.embedding_table_storage, Some(flare_helios::engram::Storage::Ram));
+        assert_eq!(opts.embedding_table_workers, Some(4));
+
+        let mut opts_disk = LoadOptions::default();
+        apply_engram_load_options(&mut opts_disk, Some(flare_helios::engram::Storage::Disk), 16.0, None).unwrap();
+        assert_eq!(opts_disk.embedding_table_storage, Some(flare_helios::engram::Storage::Disk));
+        assert_eq!(opts_disk.embedding_table_cache_bytes, Some(16 * (1u64 << 30)));
+
+        let mut opts_bad = LoadOptions::default();
+        assert!(apply_engram_load_options(&mut opts_bad, Some(flare_helios::engram::Storage::Ram), 8.0, None).is_err());
+    }
+
+    #[test]
+    fn test_parse_cli_args_new_flags() {
+        let args: Vec<String> = vec![
+            "xflare-serve",
+            "--core", "/tmp/core",
+            "--pool", "/tmp/pool.json",
+            "--devices", "0,4",
+            "--max-concurrency", "16",
+            "--engram-storage", "ram",
+            "--api-key-file", "/tmp/test.key",
+            "--numa-nodes", "0,1",
+        ].into_iter().map(String::from).collect();
+        let cli = parse_cli_args(&args).unwrap();
+        assert_eq!(cli.devices, vec![0usize, 4usize]);
+        assert_eq!(cli.max_concurrency_arg, Some(16usize));
+        assert_eq!(cli.engram_storage, Some(flare_helios::engram::Storage::Ram));
+        assert_eq!(cli.api_key_file.as_deref(), Some(std::path::Path::new("/tmp/test.key")));
+        assert_eq!(cli.numa_nodes.as_deref(), Some(&[0usize, 1][..]));
+
+        let bad_conflict: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/c", "--pool", "/tmp/p",
+            "--api-key", "abc", "--api-key-file", "/tmp/k",
+        ].into_iter().map(String::from).collect();
+        assert!(parse_cli_args(&bad_conflict).is_err());
+
+        let bad_missing_val: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/c", "--api-key-file",
+        ].into_iter().map(String::from).collect();
+        assert!(parse_cli_args(&bad_missing_val).is_err());
+    }
+
+    #[test]
+    fn test_cli_config_debug_redacts_api_key() {
+        let args: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/core", "--api-key", "super-secret-xyz",
+        ].into_iter().map(String::from).collect();
+        let cli = parse_cli_args(&args).unwrap();
+        let dbg = format!("{cli:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("super-secret-xyz"));
+    }
+
+    #[test]
+    fn test_validate_core_mailbox_abi_v10_range() {
+        let p_v10_base = temp_hot_init(
+            "compat_v10_base",
+            &format!(r#"{{"mailbox_abi_version": {}, "mailbox_struct_bytes": 6431872}}"#, MAILBOX_ABI_VERSION),
+        );
+        assert!(validate_core_mailbox_abi(&p_v10_base).is_ok());
+        let _ = fs::remove_file(p_v10_base);
+
+        let p_v10_1 = temp_hot_init(
+            "compat_v10_1",
+            &format!(r#"{{"mailbox_abi_version": {}, "mailbox_struct_bytes": 6519360}}"#, MAILBOX_ABI_VERSION),
+        );
+        assert!(validate_core_mailbox_abi(&p_v10_1).is_ok());
+        let _ = fs::remove_file(p_v10_1);
+
+        let p_small = temp_hot_init(
+            "too_small_v10",
+            &format!(r#"{{"mailbox_abi_version": {}, "mailbox_struct_bytes": 6431871}}"#, MAILBOX_ABI_VERSION),
+        );
+        assert!(validate_core_mailbox_abi(&p_small).unwrap_err().contains("XFlareMailbox struct size"));
+        let _ = fs::remove_file(p_small);
     }
 }
